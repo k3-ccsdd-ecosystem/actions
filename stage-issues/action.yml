@@ -5,7 +5,7 @@ description: 判定の PR（stage-<n> から）で、ラベル stage-<n> の開�
 # job の if（github.event_name == 'pull_request' && startsWith(github.head_ref, 'stage-')）、permissions（issues: read）。checkout は要らない
 inputs:
   github-token:
-    description: Issue を読むトークン。呼び出し側が ${{ github.token }} を渡す（権限は呼び出し側の permissions で決まる）
+    description: Issue を読むトークン。呼び出し側が github.token を渡す（権限は呼び出し側の permissions で決まる）
     required: true
 
 runs:

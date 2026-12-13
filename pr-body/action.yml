@@ -7,7 +7,7 @@ description: 実装の PR（issue-<番号> から）の本文を、Issue と、I
 # 製品のリポジトリの checkout（persist-credentials: false）
 inputs:
   github-token:
-    description: Issue を読むトークン。呼び出し側が ${{ github.token }} を渡す（権限は呼び出し側の permissions で決まる）
+    description: Issue を読むトークン。呼び出し側が github.token を渡す（権限は呼び出し側の permissions で決まる）
     required: true
   root:
     description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
