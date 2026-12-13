@@ -1,0 +1,43 @@
+name: gate-check
+description: 製品リポジトリの .ccsdd/ の gate-checker で、PR ごと・main への push ごとに成果物と判定記録を検査する（gate-check --pr-check）
+
+# 呼び出し側の job が持つもの: job の名前 gate-check（必須のステータスチェックの名前）、トリガー（pull_request、main への push）、
+# permissions（contents: read）、製品のリポジトリの checkout（fetch-depth: 0、persist-credentials: false）
+inputs:
+  root:
+    description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+    - name: gate-checker が動く
+      working-directory: ${{ inputs.root }}
+      shell: bash
+      run: node .ccsdd/gate-checker/dist/gate-check.mjs --version
+    - name: 成果物と判定記録を検査する（gate-check --pr-check）
+      # 検査する段階、失敗と警告（再判定が要る段階）の分け方、判定の後の成果物の変更の検査は gate-checker が決める（.ccsdd/docs/ の gates.md と gate-checker.md の「PR ごとの検査」）
+      # PR では refs/pull/<n>/merge を取り出すので、HEAD^1 が base の先端
+      # 入力記録の固定先は、認証情報なしで https://github.com/<リポジトリ>.git から取得する（公開リポジトリ）
+      working-directory: ${{ inputs.root }}
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        HEAD_REF: ${{ github.head_ref }}
+        BASE_REF: ${{ github.base_ref }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        BEFORE: ${{ github.event.before }}
+      run: |
+        if [ "$EVENT" = "pull_request" ]; then
+          args=(--base HEAD^1 --branch "$HEAD_REF")
+          if [ "$BASE_REF" = "$DEFAULT_BRANCH" ]; then args+=(--main); fi
+        else
+          # push の前のコミットが無い（すべて 0）ときは、差分なしで判定記録がある段階だけを検査する
+          if [[ "$BEFORE" =~ ^0+$ ]]; then BEFORE=HEAD; fi
+          args=(--base "$BEFORE")
+        fi
+        node .ccsdd/gate-checker/dist/gate-check.mjs --pr-check "${args[@]}" --github --root .

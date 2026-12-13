@@ -1,0 +1,62 @@
+name: core-lock
+description: 製品リポジトリの配布物（.ccsdd/ と .claude/）が core.lock と一致することを、core.lock のコミットの core の配布スクリプト（sync-core --check）で照合する
+
+# 呼び出し側の job が持つもの: job の名前 core-lock（必須のステータスチェックの名前）、トリガー、permissions（contents: read）、
+# 製品のリポジトリの checkout（path: product、persist-credentials: false）。core は作業ディレクトリの core に取り出す
+inputs:
+  type:
+    description: 雛形の種類（fe / be）。指定すると照合に --type を渡し、core.lock の type との一致も確かめる。spec は省略する
+    required: false
+    default: ""
+  root:
+    description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス。core と別の場所にする）
+    required: false
+    default: product
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+    - name: core.lock から配布元の core のコミットを読む
+      id: lock
+      working-directory: ${{ inputs.root }}
+      shell: bash
+      run: |
+        node - <<'JS'
+        const fs = require("node:fs");
+        const commit = String(JSON.parse(fs.readFileSync("core.lock", "utf8")).commit);
+        if (!/^[0-9a-f]{40}$/.test(commit)) {
+          console.log("::error file=core.lock::core.lock の commit が 40 桁のコミット ID ではない");
+          process.exit(1);
+        }
+        fs.appendFileSync(process.env.GITHUB_OUTPUT, `commit=${commit}\n`);
+        console.log(`配布元: k3-ccsdd-ecosystem/core ${commit}`);
+        JS
+    - name: 配布元の core を取得する
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: k3-ccsdd-ecosystem/core
+        ref: ${{ steps.lock.outputs.commit }}
+        path: core
+        persist-credentials: false
+    - name: 配布物（.ccsdd/ と .claude/）が core.lock と一致する（sync-core --check）
+      # hash・実行権限の照合と、core.lock に無いファイル・無くなったファイルの検出。照合の規則は core の sync-core リファレンスの「照合（--check）」
+      shell: bash
+      env:
+        ROOT: ${{ inputs.root }}
+        TYPE: ${{ inputs.type }}
+      run: |
+        args=(--target "$ROOT" --check)
+        if [ -n "$TYPE" ]; then args+=(--type "$TYPE"); fi
+        set +e
+        bash core/scripts/sync-core.sh "${args[@]}" > "$RUNNER_TEMP/check.tsv"
+        code=$?
+        set -e
+        cat "$RUNNER_TEMP/check.tsv"
+        awk -F '\t' 'NF == 3 { printf "::error file=%s::%s（%s）\n", $2, $3, $1 }' "$RUNNER_TEMP/check.tsv"
+        if [ "$code" -ne 0 ]; then
+          echo "配布物は手で直さない。core のクローンで scripts/sync-core.sh --target <このリポジトリ> を実行して配り直す"
+          exit 1
+        fi
