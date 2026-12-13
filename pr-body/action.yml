@@ -1,0 +1,53 @@
+name: pr-body
+description: 実装の PR（issue-<番号> から）の本文を、Issue と、Issue のラベル stage-<n> の段階の完了条件で検査する（gate-check --pr-body）
+
+# 呼び出し側の job が持つもの: job の名前 pr-body（必須のステータスチェックの名前）、
+# トリガー（pull_request の opened、edited、reopened、synchronize。本文の編集でも検査し直す）、
+# job の if（startsWith(github.head_ref, 'issue-')）、permissions（contents: read、issues: read）、
+# 製品のリポジトリの checkout（persist-credentials: false）
+inputs:
+  github-token:
+    description: Issue を読むトークン。呼び出し側が ${{ github.token }} を渡す（権限は呼び出し側の permissions で決まる）
+    required: true
+  root:
+    description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: 24
+    - name: 実装の Issue と、その段階（ラベル stage-<n>）を読む
+      id: issue
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        HEAD_REF: ${{ github.head_ref }}
+      run: |
+        if [[ ! "$HEAD_REF" =~ ^issue-([0-9]+)$ ]]; then
+          echo "::error::実装ブランチの名前は issue-<Issue 番号>（$HEAD_REF）"
+          exit 1
+        fi
+        number="${BASH_REMATCH[1]}"
+        gh issue view "$number" --json number,title,body > "$RUNNER_TEMP/issue.json"
+        stages="$(gh issue view "$number" --json labels --jq '[.labels[].name | select(test("^stage-([1-9]|1[0-2])$")) | ltrimstr("stage-")] | join(" ")')"
+        if [ "$(wc -w <<< "$stages")" -ne 1 ]; then
+          echo "::error::Issue #$number のラベル stage-<n> がちょうど 1 つではない（${stages:-なし}）"
+          exit 1
+        fi
+        echo "stage=$stages" >> "$GITHUB_OUTPUT"
+        echo "Issue #$number（段階 $stages）"
+    - name: PR の本文を検査する（gate-check --pr-body）
+      working-directory: ${{ inputs.root }}
+      shell: bash
+      env:
+        BODY: ${{ github.event.pull_request.body }}
+        STAGE: ${{ steps.issue.outputs.stage }}
+      run: |
+        printf '%s\n' "$BODY" | tr -d '\r' > "$RUNNER_TEMP/pr-body.md"
+        node .ccsdd/gate-checker/dist/gate-check.mjs --stage "$STAGE" --root . \
+          --pr-body "$RUNNER_TEMP/pr-body.md" --issue "$RUNNER_TEMP/issue.json"

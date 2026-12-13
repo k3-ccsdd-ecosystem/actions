@@ -1,0 +1,32 @@
+name: stage-issues
+description: 判定の PR（stage-<n> から）で、ラベル stage-<n> の開いている実装の Issue が 0 件であることを確かめる
+
+# 呼び出し側の job が持つもの: job の名前 stage-issues（必須のステータスチェックの名前）、トリガー（pull_request）、
+# job の if（github.event_name == 'pull_request' && startsWith(github.head_ref, 'stage-')）、permissions（issues: read）。checkout は要らない
+inputs:
+  github-token:
+    description: Issue を読むトークン。呼び出し側が ${{ github.token }} を渡す（権限は呼び出し側の permissions で決まる）
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: ラベル stage-<n> の開いている Issue が 0 件
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        HEAD_REF: ${{ github.head_ref }}
+      run: |
+        if [[ ! "$HEAD_REF" =~ ^stage-([1-9]|1[0-2])$ ]]; then
+          echo "::notice::$HEAD_REF は段階の作業ブランチの名前ではないため、検査しない"
+          exit 0
+        fi
+        label="stage-${BASH_REMATCH[1]}"
+        open="$(gh issue list --label "$label" --state open --limit 500 --json number,title --jq '.[] | "#\(.number) \(.title)"')"
+        if [ -n "$open" ]; then
+          echo "::error::ラベル $label の開いている Issue がある。実装の PR をマージして閉じてから判定する"
+          printf '%s\n' "$open"
+          exit 1
+        fi
+        echo "ラベル $label の開いている Issue は 0 件"
