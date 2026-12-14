@@ -2,7 +2,7 @@
 
 CCSDD エコシステムの CI 部品（GitHub Actions の composite action）。
 
-雛形（template-spec、template-fe、template-be）と、雛形から作った製品リポジトリの CI は、雛形の種類によらない検査を、このリポジトリの部品を 40 桁のコミット SHA で固定して呼ぶ。検査の規則（完了条件、配布物の照合）は core の gate-checker と配布スクリプトが持ち、部品はそれを呼ぶだけ。エコシステムの機能の仕様は core の [機能仕様書](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/reference/ecosystem/functions.md) にあり、この README は機能 ID で参照する（部品の共有は F5-6）。
+雛形（template-spec、template-fe、template-be、template-infra）と、雛形から作った製品リポジトリの CI は、雛形の種類によらない検査と、infra の IaC とデプロイの手順を、このリポジトリの部品を 40 桁のコミット SHA で固定して呼ぶ。検査の規則（完了条件、配布物の照合）は core の gate-checker と配布スクリプトが持ち、部品はそれを呼ぶだけ。エコシステムの機能の仕様は core の [機能仕様書](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/reference/ecosystem/functions.md) にあり、この README は機能 ID で参照する（部品の共有は F5-6）。
 
 この README の構成（初めて読むときは 1 から順に）:
 
@@ -24,9 +24,16 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `stage-issues` | 判定の PR で、段階の実装の Issue がすべて閉じている | `stage-issues` | F3-5 | fe、be |
 | `pr-body` | 実装の PR の本文（Issue の ID の継承） | `pr-body` | F2-5 | fe、be |
 | `close-issues` | 既定のブランチ以外へマージした PR の本文の closing keywords の Issue を閉じる | `close-issues` | F1-6 | fe、be |
+| `terraform-check` | IaC の静的検査（整形、backend なしの初期化と検証、tflint） | `iac-check` | F9-6 | infra |
+| `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示 | `plan` | F9-6 | infra |
+| `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
+| `deploy-static-s3` | 固定した fe のコミットのビルド、S3 への同期、CloudFront の無効化 | `deploy-fe` | F9-7 | infra |
+| `deploy-ec2-ssm` | 固定した be のコミットのビルドと、Run Command での EC2 への配置と再起動 | `deploy-be` | F9-7 | infra |
+| `smoke` | 疎通の確認の表の行ごとの状態コード | `smoke` | F9-8 | infra |
 
-- 部品の名前は、呼び出す job の名前と同じ。job の名前は ruleset の必須のステータスチェックの名前で、部品を使っても変わらない
+- 部品の名前は、呼び出す job の名前と同じ。job の名前は ruleset の必須のステータスチェックの名前で、部品を使っても変わらない。infra の部品は例外で、呼び出す job の名前は表の列のとおり（core の段階 8 の設計で決めた job の名前）
 - 技術スタックごとの検査（コードの検査、E2E、契約の検証、BE の起動）は、雛形ごとの CI に置き、部品にしない
+- デプロイの部品は、FE を S3 と CloudFront、BE を EC2 に AWS Systems Manager で配置する型だけを持つ。ほかの型は Issue で足す
 
 ## 2. 部品の呼び出し方
 
@@ -63,10 +70,30 @@ jobs:
 - `root` は製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）。`core-lock` は配布元の core を作業ディレクトリの `core` に取り出すため、製品のリポジトリを `core` と別の場所（既定 `product`）に取り出す
 - 部品は Node.js 24 を用意してから、製品のリポジトリの `.ccsdd/gate-checker/` と、`core.lock` のコミットの core の配布スクリプトを呼ぶ
 
+### infra の部品
+
+infra の部品は AWS の認証をしない。`id-token: write`、`environment`、AWS の認証（`aws-actions/configure-aws-credentials` でロールを引き受ける）は呼び出し側の job に置く。どの部品も、製品の infra リポジトリの checkout（`persist-credentials: false`）を呼び出し側に求める。
+
+| 部品 | 入力（既定） | 出力 | 権限 | 認証 |
+|---|---|---|---|---|
+| `terraform-check` | `root`（`.`）、`terraform-version`（`1.14.7`）、`tflint-version`（`v0.66.0`）、`github-token`（空） | `environments` | `contents: read` | 要らない |
+| `terraform-plan` | `root`、`environments`（空は全環境）、`state-bucket`、`github-token`（空はコメントしない）、`terraform-version` | `changed` | `contents: read`、`id-token: write`、`pull-requests: write` | plan 用のロール |
+| `terraform-apply` | `root`、`environment`（必須）、`state-bucket`（必須）、`terraform-version` | なし | `contents: read`、`id-token: write` | apply 用のロール |
+| `deploy-static-s3` | `root`、`environment`（必須）、`state-bucket`（必須）、`inputs-record`（`docs/07-nfr/inputs.md`）、`input-id`（`6-3`）、`bucket-output`（`fe_bucket_name`）、`distribution-output`（`fe_distribution_id`）、`api-url-output`（`be_url`）、`build-directory`（`dist`）、`node-version`（`24`）、`terraform-version` | `commit`、`invalidation-id` | `contents: read`、`id-token: write` | apply 用のロール |
+| `deploy-ec2-ssm` | `root`、`environment`（必須）、`state-bucket`（必須）、`inputs-record`、`input-id`（`5-7`）、`instance-output`（`be_instance_id`）、`artifact-bucket-output`（`be_artifact_bucket_name`）、`app-directory`（`/opt/app`）、`service`（`app`）、`timeout-seconds`（`600`）、`node-version`、`terraform-version` | `commit`、`command-id` | `contents: read`、`id-token: write` | apply 用のロール |
+| `smoke` | `root`、`environment`（必須）、`state-bucket`（必須）、`table`（`docs/08-infra/environments.md`）、`attempts`（`10`）、`interval-seconds`（`15`）、`terraform-version` | `result` | `contents: read`、`id-token: write` | plan 用のロール |
+
+- 環境は `envs/<環境>/` のうち `*.tf` を持つディレクトリ。環境が無ければ、`terraform-check` と `terraform-plan` は検査せずに合格する（雛形の状態）
+- `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
+- `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレスだけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
+- デプロイの部品は、入力記録の「固定する参照先」の表から、`input-id` の行のリポジトリとコミットを読んでビルドする。IaC の出力の名前は infra の構成規約（`CLAUDE.md`）にあり、バケット名・配信の ID・インスタンスの ID はログで伏せる
+- `deploy-ec2-ssm` は SSH を使わない。配布物を S3 に置き、Run Command（`AWS-RunShellScript`）で `<app-directory>/releases/<コミット>/` に展開し、`<app-directory>/current` を向け替えて systemd のユニット `<service>` を再起動する。インスタンスに要るもの（SSM Agent、AWS CLI、Node.js、配布物のバケットの読み取り、ユニット）は製品の IaC が作る
+- `smoke` は、見出しに「疎通の確認」を含む節の最初の表（列: 確認、URL の出力、パス、期待する応答）の行ごとに、出力の URL とパスへ GET を送り、期待する応答の先頭の 3 桁の状態コードと比べる
+
 ## 4. 版の上げ方
 
 1. このリポジトリでブランチを切って部品を直し、PR を作る。CI（`check-actions`）の合格を確かめてマージする
-2. 3 つの雛形で、部品の SHA を 1 のマージでできた main のコミットの SHA に置き換える PR を作り、雛形の CI の合格を確かめてマージする
+2. 部品を使う雛形で、部品の SHA を 1 のマージでできた main のコミットの SHA に置き換える PR を作り、雛形の CI の合格を確かめてマージする
 3. 作った製品リポジトリへは、雛形の README の「core への追従」で届く（CI の定義は雛形から写すファイル）
 
 - 手順の詳細と確かめ方は、core の [core の保守](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/how-to/maintain.md) の「CI の部品の更新」にある
