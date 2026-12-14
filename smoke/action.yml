@@ -21,6 +21,10 @@ inputs:
     description: 疎通の確認の表を持つ文書（root からの相対パス）。見出し「疎通の確認」の後の最初の表を読む
     required: false
     default: docs/08-infra/environments.md
+  stage-branch:
+    description: 表を読む作業ブランチ。リモートにあれば、その先端の table を読む（8-8 のデプロイは判定の PR のマージの前に行い、8-2 は作業ブランチにだけあるため）。無ければ取り出した root の table を読む。空なら常に root の table を読む
+    required: false
+    default: stage-8
   attempts:
     description: 1 つの確認で、期待する状態コードになるまで試す回数
     required: false
@@ -42,12 +46,40 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: 表を読む文書を決める（リモートに作業ブランチがあればその先端）
+      id: table
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        TABLE: ${{ inputs.table }}
+        BRANCH: ${{ inputs.stage-branch }}
+      run: |
+        path="$TABLE"
+        if [ -n "$BRANCH" ]; then
+          rc=0
+          git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" > /dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch --quiet --no-tags --depth=1 origin "refs/heads/$BRANCH"
+            path="$RUNNER_TEMP/smoke-table.md"
+            if ! git show "FETCH_HEAD:$TABLE" > "$path"; then
+              echo "::error::$BRANCH に $TABLE が無い"
+              exit 1
+            fi
+            echo "表は $BRANCH（$(git rev-parse --short FETCH_HEAD)）の $TABLE から読む"
+          elif [ "$rc" -eq 2 ]; then
+            echo "リモートに $BRANCH が無いため、表は取り出した $TABLE から読む"
+          else
+            echo "::error::リモートの $BRANCH の有無を確かめられない（git ls-remote の終了コード $rc）"
+            exit 1
+          fi
+        fi
+        echo "path=$path" >> "$GITHUB_OUTPUT"
     - name: 入力を確かめる
       shell: bash
       working-directory: ${{ inputs.root }}
       env:
         ENVIRONMENT: ${{ inputs.environment }}
-        TABLE: ${{ inputs.table }}
+        TABLE: ${{ steps.table.outputs.path }}
         ATTEMPTS: ${{ inputs.attempts }}
         INTERVAL: ${{ inputs.interval-seconds }}
       run: |
@@ -74,7 +106,7 @@ runs:
       env:
         ENVIRONMENT: ${{ inputs.environment }}
         STATE_BUCKET: ${{ inputs.state-bucket }}
-        TABLE: ${{ inputs.table }}
+        TABLE: ${{ steps.table.outputs.path }}
         ATTEMPTS: ${{ inputs.attempts }}
         INTERVAL: ${{ inputs.interval-seconds }}
       run: |
