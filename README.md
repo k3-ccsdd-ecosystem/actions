@@ -27,8 +27,10 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `terraform-check` | IaC の静的検査（整形、backend なしの初期化と検証、tflint） | `iac-check` | F9-6 | infra |
 | `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示 | `plan` | F9-6 | infra |
 | `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
-| `deploy-static-s3` | 固定した fe のコミットのビルド、S3 への同期、CloudFront の無効化 | `deploy-fe` | F9-7 | infra |
-| `deploy-ec2-ssm` | 固定した be のコミットのビルドと、Run Command での EC2 への配置と再起動 | `deploy-be` | F9-7 | infra |
+| `terraform-output` | 1 つの環境の秘密でない IaC の出力（公開の URL）を読み、後の job へ渡す | `outputs` | F9-7 | infra |
+| `build-node` | 入力記録で固定した fe か be のコミットのビルドと、配布物の artifact | `build-fe`、`build-be` | F9-7 | infra |
+| `deploy-static-s3` | fe の artifact の S3 への同期と、CloudFront の無効化 | `deploy-fe` | F9-7 | infra |
+| `deploy-ec2-ssm` | be の artifact の、Run Command での EC2 への配置と再起動 | `deploy-be` | F9-7 | infra |
 | `smoke` | 疎通の確認の表の行ごとの状態コード | `smoke` | F9-8 | infra |
 
 - 部品の名前は、呼び出す job の名前と同じ。job の名前は ruleset の必須のステータスチェックの名前で、部品を使っても変わらない。infra の部品は例外で、呼び出す job の名前は表の列のとおり（core の段階 8 の設計で決めた job の名前）
@@ -74,20 +76,37 @@ jobs:
 
 infra の部品は AWS の認証をしない。`id-token: write`、`environment`、AWS の認証（`aws-actions/configure-aws-credentials` でロールを引き受ける）は呼び出し側の job に置く。どの部品も、製品の infra リポジトリの checkout（`persist-credentials: false`）を呼び出し側に求める。
 
+#### 認証情報と第三者のコード
+
+- 認証情報のある job（`id-token: write`、AWS の認証、secret、environment のどれかを持つ job）で動く部品は、製品のコードとその依存（npm パッケージの install スクリプトを含む）を実行しない。実行するのは、40 桁の SHA で固定した action、Terraform（provider は `.terraform.lock.hcl` の hash で固定）、AWS CLI、curl だけ
+- 製品の fe と be のビルド（`npm ci`、`npm run build`）は `build-node` だけが行い、`build-node` を呼ぶ job は `permissions: contents: read` だけにして、environment、`id-token: write`、AWS の認証、secret を持たせない。配布物は artifact でデプロイの job へ渡す
+- 理由: `id-token: write` の job では、run の step から OIDC のトークンを取り直してロールを引き受けられるため、環境変数を消すだけでは依存のスクリプトから認証情報を守れない
+- `terraform-plan` は PR のブランチの Terraform のコードを plan 用のロールで動かす。呼び出し側の `if` で、同じリポジトリのブランチからの PR に限る
+
+#### 前提
+
+- `build-node` が取り出す製品の fe と be のリポジトリは公開（呼び出し側の `github.token` で取り出す）
+- `build-node` は ubuntu-latest（x86_64）の runner で依存を入れる。BE のインスタンスの CPU の種類が違うと、ネイティブの依存を含む配布物は動かない
+
 | 部品 | 入力（既定） | 出力 | 権限 | 認証 |
 |---|---|---|---|---|
-| `terraform-check` | `root`（`.`）、`terraform-version`（`1.14.7`）、`tflint-version`（`v0.66.0`）、`github-token`（空） | `environments` | `contents: read` | 要らない |
+| `terraform-check` | `root`（`.`）、`terraform-version`（`1.14.7`）、`tflint-version`（`v0.66.0`）、`github-token`（空）、`expect-environment`（空） | `environments` | `contents: read` | 要らない |
 | `terraform-plan` | `root`、`environments`（空は全環境）、`state-bucket`、`github-token`（空はコメントしない）、`terraform-version` | `changed` | `contents: read`、`id-token: write`、`pull-requests: write` | plan 用のロール |
 | `terraform-apply` | `root`、`environment`（必須）、`state-bucket`（必須）、`terraform-version` | なし | `contents: read`、`id-token: write` | apply 用のロール |
-| `deploy-static-s3` | `root`、`environment`（必須）、`state-bucket`（必須）、`inputs-record`（`docs/07-nfr/inputs.md`）、`input-id`（`6-3`）、`bucket-output`（`fe_bucket_name`）、`distribution-output`（`fe_distribution_id`）、`api-url-output`（`be_url`）、`build-directory`（`dist`）、`node-version`（`24`）、`terraform-version` | `commit`、`invalidation-id` | `contents: read`、`id-token: write` | apply 用のロール |
-| `deploy-ec2-ssm` | `root`、`environment`（必須）、`state-bucket`（必須）、`inputs-record`、`input-id`（`5-7`）、`instance-output`（`be_instance_id`）、`artifact-bucket-output`（`be_artifact_bucket_name`）、`app-directory`（`/opt/app`）、`service`（`app`）、`timeout-seconds`（`600`）、`node-version`、`terraform-version` | `commit`、`command-id` | `contents: read`、`id-token: write` | apply 用のロール |
+| `terraform-output` | `root`、`environment`（必須）、`state-bucket`（必須）、`names`（必須）、`terraform-version` | `values`（JSON） | `contents: read`、`id-token: write` | plan 用のロール |
+| `build-node` | `root`、`inputs-record`（`docs/07-nfr/inputs.md`）、`input-id`（必須）、`name`（必須）、`package`（必須。`build-output` か `app`）、`build-directory`（`dist`）、`build-env`（空）、`node-version`（`24`）、`retention-days`（`1`） | `repository`、`commit`、`artifact` | `contents: read` だけ | しない（決まり） |
+| `deploy-static-s3` | `root`、`environment`（必須）、`state-bucket`（必須）、`commit`（必須）、`artifact-prefix`（`fe`）、`bucket-output`（`fe_bucket_name`）、`distribution-output`（`fe_distribution_id`）、`terraform-version` | `commit`、`invalidation-id` | `contents: read`、`id-token: write` | apply 用のロール |
+| `deploy-ec2-ssm` | `root`、`environment`（必須）、`state-bucket`（必須）、`commit`（必須）、`artifact-prefix`（`be`）、`instance-output`（`be_instance_id`）、`artifact-bucket-output`（`be_artifact_bucket_name`）、`app-directory`（`/opt/app`）、`service`（`app`）、`timeout-seconds`（`600`）、`terraform-version` | `commit`、`command-id` | `contents: read`、`id-token: write` | apply 用のロール |
 | `smoke` | `root`、`environment`（必須）、`state-bucket`（必須）、`table`（`docs/08-infra/environments.md`）、`attempts`（`10`）、`interval-seconds`（`15`）、`terraform-version` | `result` | `contents: read`、`id-token: write` | plan 用のロール |
 
 - 環境は `envs/<環境>/` のうち `*.tf` を持つディレクトリ。環境が無ければ、`terraform-check` と `terraform-plan` は検査せずに合格する（雛形の状態）
 - `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
 - `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレスだけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
-- デプロイの部品は、入力記録の「固定する参照先」の表から、`input-id` の行のリポジトリとコミットを読んでビルドする。IaC の出力の名前は infra の構成規約（`CLAUDE.md`）にあり、バケット名・配信の ID・インスタンスの ID はログで伏せる
-- `deploy-ec2-ssm` は SSH を使わない。配布物を S3 に置き、Run Command（`AWS-RunShellScript`）で `<app-directory>/releases/<コミット>/` に展開し、`<app-directory>/current` を向け替えて systemd のユニット `<service>` を再起動する。インスタンスに要るもの（SSM Agent、AWS CLI、Node.js、配布物のバケットの読み取り、ユニット）は製品の IaC が作る
+- `terraform-check` の `expect-environment` は、手入力の環境の名前を、environment を参照する job の前に確かめるために使う（存在しない名前の environment を参照すると、GitHub は保護の無い environment を作る）
+- `build-node` は、入力記録の「固定する参照先」の表から `input-id` の行のリポジトリとコミットを読んでビルドし、配布物を artifact `<name>-<コミット>` に上げる（`.git` と `.env` 系を含めない）。デプロイの部品は、ビルドの job の出力 `commit` を受け取り、同じ名前の artifact を取り出す
+- ロールバック（前に成功した実行の再実行）は Re-run all jobs で行う。ビルドの job からやり直すため、artifact の保持期限（既定 1 日）を過ぎていても動く
+- `terraform-output` は、伏せた値を含む job の出力が後の job に渡らないため、秘密でない値（公開の URL）だけに使う。デプロイの部品は、バケット名・配信の ID・インスタンスの ID を同じ step の中で読んで使い、ログで伏せる。IaC の出力の名前は infra の構成規約（`CLAUDE.md`）にある
+- `deploy-ec2-ssm` は SSH を使わない。配布物を S3 に置き、Run Command（`AWS-RunShellScript`。コマンドの 1 行目を `#!/bin/sh` にする）で `<app-directory>/releases/<コミット>/` に展開し、`<app-directory>/current` を向け替えて systemd のユニット `<service>` を再起動する。インスタンスに要るもの（SSM Agent、AWS CLI、Node.js、配布物のバケットの読み取り、ユニット）は製品の IaC が作る
 - `smoke` は、見出しに「疎通の確認」を含む節の最初の表（列: 確認、URL の出力、パス、期待する応答）の行ごとに、出力の URL とパスへ GET を送り、期待する応答の先頭の 3 桁の状態コードと比べる
 
 ## 4. 版の上げ方

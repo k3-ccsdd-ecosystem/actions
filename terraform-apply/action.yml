@@ -1,6 +1,7 @@
 name: terraform-apply
 description: infra の 1 つの環境で plan を作り、その plan のファイルを apply する。適用した操作の要約（件数とアドレス）を実行の要約（Summary）に出す
 
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定）、AWS CLI だけ
 # 呼び出し側の job が持つもの: job の名前 apply、トリガー（main への push と手動）、environment（承認者の承認で止まる。デプロイできるブランチは main）、
 # permissions（contents: read、id-token: write）、製品のリポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で apply 用のロールを引き受ける）。この部品は認証をしない

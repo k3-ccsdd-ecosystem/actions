@@ -1,12 +1,17 @@
 name: deploy-ec2-ssm
-description: 7-2 の入力記録で固定した be のコミットを取り出してビルドし、IaC の出力の S3 バケットへ置いて、AWS Systems Manager の Run Command で EC2 のインスタンスに配置して再起動する（SSH を使わない）
+description: build-node が上げた be の配布物（artifact）を取り出して IaC の出力の S3 バケットへ置き、AWS Systems Manager の Run Command で EC2 のインスタンスに配置して再起動する（SSH を使わない）。ビルドはしない
 
-# 呼び出し側の job が持つもの: job の名前 deploy-be、トリガー（手動）、environment（承認者の承認で止まる。デプロイできるブランチは main）、
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。
+# この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定）と AWS CLI だけで、npm と node を動かさない
+# 呼び出し側の job が持つもの: job の名前 deploy-be、needs（build-be）、トリガー（手動）、environment（承認者の承認で止まる。デプロイできるブランチは main）、
 # permissions（contents: read、id-token: write）、製品の infra リポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で apply 用のロールを引き受ける）。この部品は認証をしない
-# 読む IaC の出力（envs/<環境>/ の output。名前は infra の構成規約）: BE のインスタンスの ID、BE の配布物を置く S3 バケット
-# インスタンスの前提（製品の IaC が作る）: SSM Agent と Systems Manager の管理対象、AWS CLI、Node.js、配布物のバケットの読み取りの権限、
-# <app-directory>/current を作業ディレクトリにして起動する systemd のユニット <service>
+# 読む IaC の出力（envs/<環境>/ の output。名前は infra の構成規約）: BE のインスタンスの ID、BE の配布物を置く S3 バケット。
+# 伏せた値は step の出力にせず、読む・使うを 1 つの step の中で行う
+# 前提:
+# - 配布物はビルドした runner（ubuntu-latest、x86_64）の上で依存を入れたもの。インスタンスの CPU の種類が違うと、ネイティブの依存を含む配布物は動かない
+# - インスタンス（製品の IaC が作る）: SSM Agent と Systems Manager の管理対象、AWS CLI、Node.js、配布物のバケットの読み取りの権限、
+#   <app-directory>/current を作業ディレクトリにして起動する systemd のユニット <service>
 # インスタンスで行うこと: 配布物を <app-directory>/releases/<コミット>/ に展開し、<app-directory>/current をそこへ向け、<service> を再起動する。releases は新しい 5 つを残す
 inputs:
   root:
@@ -19,14 +24,13 @@ inputs:
   state-bucket:
     description: state の S3 バケットの名前。init の -backend-config=bucket=... に渡す（呼び出し側が secret から渡す）
     required: true
-  inputs-record:
-    description: 7-2 の入力記録（root からの相対パス）。「固定する参照先」の表から be のリポジトリとコミットを読む
+  commit:
+    description: デプロイするコミット（40 桁）。build-node の出力 commit を渡す。artifact の名前 <artifact-prefix>-<commit> を決める
+    required: true
+  artifact-prefix:
+    description: build-node の name と同じ値
     required: false
-    default: docs/07-nfr/inputs.md
-  input-id:
-    description: 入力記録の「入力」の小項目 ID。この行のリポジトリとコミットをビルドする
-    required: false
-    default: "5-7"
+    default: be
   instance-output:
     description: BE の EC2 のインスタンスの ID の出力の名前
     required: false
@@ -47,10 +51,6 @@ inputs:
     description: Run Command の完了を待つ秒数
     required: false
     default: "600"
-  node-version:
-    description: ビルドに使う Node.js の版
-    required: false
-    default: "24"
   terraform-version:
     description: 使う Terraform の版（hashicorp/setup-terraform の terraform_version）
     required: false
@@ -58,8 +58,8 @@ inputs:
 
 outputs:
   commit:
-    description: デプロイした be のコミット（40 桁）
-    value: ${{ steps.source.outputs.commit }}
+    description: デプロイしたコミット（40 桁）
+    value: ${{ inputs.commit }}
   command-id:
     description: Run Command のコマンド ID
     value: ${{ steps.deploy.outputs.command-id }}
@@ -67,20 +67,28 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: 入力を確かめ、入力記録から be のリポジトリとコミットを読む
-      id: source
+    - name: 入力を確かめる
       shell: bash
       working-directory: ${{ inputs.root }}
       env:
         ENVIRONMENT: ${{ inputs.environment }}
-        RECORD: ${{ inputs.inputs-record }}
-        INPUT_ID: ${{ inputs.input-id }}
+        COMMIT: ${{ inputs.commit }}
+        PREFIX: ${{ inputs.artifact-prefix }}
+        STATE_BUCKET: ${{ inputs.state-bucket }}
         APP_DIRECTORY: ${{ inputs.app-directory }}
         SERVICE: ${{ inputs.service }}
         TIMEOUT: ${{ inputs.timeout-seconds }}
       run: |
         if [[ ! "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || ! compgen -G "envs/$ENVIRONMENT/*.tf" > /dev/null; then
           echo "::error::環境 $ENVIRONMENT が envs/ の下に無い（名前は小文字・数字・_・-）"
+          exit 1
+        fi
+        if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$PREFIX" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+          echo "::error::commit（40 桁）か artifact-prefix の形が違う"
+          exit 1
+        fi
+        if [ -z "$STATE_BUCKET" ]; then
+          echo "::error::state-bucket が空。呼び出し側が secret（TF_STATE_BUCKET）を渡しているかを確かめる"
           exit 1
         fi
         # インスタンスで実行するコマンドに埋めるため、使える文字を絞る
@@ -96,56 +104,35 @@ runs:
           echo "::error::timeout-seconds は 30 以上の整数にする"
           exit 1
         fi
-        if [ ! -f "$RECORD" ]; then
-          echo "::error file=$RECORD::入力記録が無い"
-          exit 1
-        fi
-        # 「固定する参照先」の表の行のうち、「入力」が「<input-id> 」で始まる最初の行（列: 入力、リポジトリ、パス、コミット、…）
-        row="$(awk -F '|' -v id="$INPUT_ID" '
-          /^## / { in_table = ($0 ~ /^## 固定する参照先/) }
-          in_table && /^\|/ {
-            name = $2; gsub(/^[ \t]+|[ \t]+$/, "", name)
-            if (index(name, id " ") == 1) {
-              repo = $3; commit = $5
-              gsub(/[ \t`]/, "", repo); gsub(/[ \t`]/, "", commit)
-              print repo " " commit
-              exit
-            }
-          }' "$RECORD")"
-        repo="${row%% *}"
-        commit="${row##* }"
-        if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error file=$RECORD::入力 $INPUT_ID の行のリポジトリかコミット（40 桁）が読めない"
-          exit 1
-        fi
-        echo "repository=$repo" >> "$GITHUB_OUTPUT"
-        echo "commit=$commit" >> "$GITHUB_OUTPUT"
-        echo "デプロイの対象: $repo $commit（入力 $INPUT_ID）"
-    - name: be の固定したコミットを取り出す
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: 配布物を取り出す
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        repository: ${{ steps.source.outputs.repository }}
-        ref: ${{ steps.source.outputs.commit }}
-        path: .ccsdd-deploy/be
-        persist-credentials: false
+        name: ${{ inputs.artifact-prefix }}-${{ inputs.commit }}
+        path: ${{ runner.temp }}/deploy-ec2-ssm
     - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
       with:
         terraform_version: ${{ inputs.terraform-version }}
         terraform_wrapper: false
-    - name: IaC の出力を読む
-      id: outputs
+    - name: IaC の出力を読み、配布物を S3 に置き、Run Command でインスタンスに配置する
+      id: deploy
       shell: bash
       working-directory: ${{ inputs.root }}
       env:
         ENVIRONMENT: ${{ inputs.environment }}
         STATE_BUCKET: ${{ inputs.state-bucket }}
+        COMMIT: ${{ inputs.commit }}
+        ARCHIVE: ${{ runner.temp }}/deploy-ec2-ssm/${{ inputs.artifact-prefix }}-${{ inputs.commit }}.tgz
         INSTANCE_OUTPUT: ${{ inputs.instance-output }}
         ARTIFACT_BUCKET_OUTPUT: ${{ inputs.artifact-bucket-output }}
+        APP_DIRECTORY: ${{ inputs.app-directory }}
+        SERVICE: ${{ inputs.service }}
+        TIMEOUT: ${{ inputs.timeout-seconds }}
       run: |
         echo "::add-mask::$STATE_BUCKET"
         dir="envs/$ENVIRONMENT"
         json="$RUNNER_TEMP/outputs-be.json"
-        trap 'rm -f "$json"' EXIT
+        params="$RUNNER_TEMP/ssm-parameters.json"
+        trap 'rm -f "$json" "$params"' EXIT
         terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" > /dev/null
         terraform -chdir="$dir" output -json > "$json"
         instance="$(jq -r --arg n "$INSTANCE_OUTPUT" '.[$n].value // empty' "$json")"
@@ -160,43 +147,18 @@ runs:
         fi
         echo "::add-mask::$instance"
         echo "::add-mask::$bucket"
-        {
-          echo "instance=$instance"
-          echo "bucket=$bucket"
-        } >> "$GITHUB_OUTPUT"
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-      with:
-        node-version: ${{ inputs.node-version }}
-    - name: be をビルドし、配布物（実行に要る依存を含む）を作る
-      shell: bash
-      working-directory: .ccsdd-deploy/be
-      run: |
-        npm ci
-        npm run build
-        npm prune --omit=dev
-        tar -czf "$RUNNER_TEMP/be.tgz" --exclude=.git .
-    - name: 配布物を S3 に置き、Run Command でインスタンスに配置する
-      id: deploy
-      shell: bash
-      env:
-        COMMIT: ${{ steps.source.outputs.commit }}
-        INSTANCE: ${{ steps.outputs.outputs.instance }}
-        BUCKET: ${{ steps.outputs.outputs.bucket }}
-        APP_DIRECTORY: ${{ inputs.app-directory }}
-        SERVICE: ${{ inputs.service }}
-        TIMEOUT: ${{ inputs.timeout-seconds }}
-      run: |
-        key="be/$COMMIT.tgz"
-        aws s3 cp "$RUNNER_TEMP/be.tgz" "s3://$BUCKET/$key" --only-show-errors
-        rm -f "$RUNNER_TEMP/be.tgz"
 
-        # インスタンスの上の sh で順に実行する。値は前の step で文字を絞ってある
+        key="be/$COMMIT.tgz"
+        aws s3 cp "$ARCHIVE" "s3://$bucket/$key" --only-show-errors
+
+        # 1 行目の #!/bin/sh で、インスタンスの上のシェルを決める。値は前の step と上で文字を絞ってある
         release="$APP_DIRECTORY/releases/$COMMIT"
         commands=(
+          "#!/bin/sh"
           "set -eu"
           "mkdir -p '$APP_DIRECTORY/releases'"
           "rm -rf '$release.tmp' && mkdir -p '$release.tmp'"
-          "aws s3 cp 's3://$BUCKET/$key' '$release.tmp.tgz' --only-show-errors"
+          "aws s3 cp 's3://$bucket/$key' '$release.tmp.tgz' --only-show-errors"
           "tar -xzf '$release.tmp.tgz' -C '$release.tmp' && rm -f '$release.tmp.tgz'"
           "rm -rf '$release' && mv '$release.tmp' '$release'"
           "ln -sfn '$release' '$APP_DIRECTORY/current'"
@@ -204,16 +166,15 @@ runs:
           "systemctl is-active '$SERVICE'"
           "ls -1dt '$APP_DIRECTORY'/releases/*/ | tail -n +6 | xargs -r rm -rf"
         )
-        printf '%s\n' "${commands[@]}" | jq -R . | jq -s '{commands: .}' > "$RUNNER_TEMP/ssm-parameters.json"
+        printf '%s\n' "${commands[@]}" | jq -R . | jq -s '{commands: .}' > "$params"
 
         command_id="$(aws ssm send-command \
           --document-name AWS-RunShellScript \
-          --instance-ids "$INSTANCE" \
-          --parameters "file://$RUNNER_TEMP/ssm-parameters.json" \
+          --instance-ids "$instance" \
+          --parameters "file://$params" \
           --timeout-seconds "$TIMEOUT" \
           --comment "ccsdd deploy-be ${COMMIT:0:12}" \
           --query Command.CommandId --output text)"
-        rm -f "$RUNNER_TEMP/ssm-parameters.json"
         echo "command-id=$command_id" >> "$GITHUB_OUTPUT"
         echo "Run Command のコマンド ID: $command_id"
 
@@ -222,14 +183,14 @@ runs:
         status=""
         while [ "$SECONDS" -lt "$deadline" ]; do
           sleep 5
-          status="$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE" \
+          status="$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance" \
             --query Status --output text 2> /dev/null || true)"
           case "$status" in
             Success|Failed|Cancelled|TimedOut) break ;;
           esac
         done
         echo "::group::インスタンスでの出力"
-        aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE" \
+        aws ssm get-command-invocation --command-id "$command_id" --instance-id "$instance" \
           --query '[StatusDetails, StandardOutputContent, StandardErrorContent]' --output text || true
         echo "::endgroup::"
         if [ "$status" != "Success" ]; then

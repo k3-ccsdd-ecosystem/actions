@@ -1,0 +1,80 @@
+name: terraform-output
+description: infra の 1 つの環境の IaC の出力のうち、秘密でない値（公開の URL など）を読み、JSON の出力にして後の job へ渡す
+
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。
+# この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定）だけ
+# 呼び出し側の job が持つもの: job の名前、トリガー、permissions（contents: read、id-token: write）、製品の infra リポジトリの checkout（persist-credentials: false）、
+# AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける）。この部品は認証をしない
+# 秘密の値、アカウント ID を含む値（バケット名、ロールの ARN）を names に入れない。伏せた値（::add-mask::）を含む job の出力は後の job に渡らない
+inputs:
+  root:
+    description: 製品の infra リポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  environment:
+    description: 読む環境の名前（envs/<環境>）
+    required: true
+  state-bucket:
+    description: state の S3 バケットの名前。init の -backend-config=bucket=... に渡す（呼び出し側が secret から渡す）
+    required: true
+  names:
+    description: 読む出力の名前（空白区切り）。どれかが無いか空なら失敗する
+    required: true
+  terraform-version:
+    description: 使う Terraform の版（hashicorp/setup-terraform の terraform_version）
+    required: false
+    default: 1.14.7
+
+outputs:
+  values:
+    description: 出力の名前と値の JSON（例 {"be_url":"https://..."}）
+    value: ${{ steps.read.outputs.values }}
+
+runs:
+  using: composite
+  steps:
+    - name: 入力を確かめる
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        NAMES: ${{ inputs.names }}
+      run: |
+        if [[ ! "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || ! compgen -G "envs/$ENVIRONMENT/*.tf" > /dev/null; then
+          echo "::error::環境 $ENVIRONMENT が envs/ の下に無い（名前は小文字・数字・_・-）"
+          exit 1
+        fi
+        for n in $NAMES; do
+          if [[ ! "$n" =~ ^[a-z_][a-z0-9_]*$ ]]; then
+            echo "::error::出力の名前 $n が Terraform の名前の形でない"
+            exit 1
+          fi
+        done
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+    - name: 出力を読む
+      id: read
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        STATE_BUCKET: ${{ inputs.state-bucket }}
+        NAMES: ${{ inputs.names }}
+      run: |
+        echo "::add-mask::$STATE_BUCKET"
+        dir="envs/$ENVIRONMENT"
+        json="$RUNNER_TEMP/outputs-read.json"
+        trap 'rm -f "$json"' EXIT
+        terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" > /dev/null
+        terraform -chdir="$dir" output -json > "$json"
+        # shellcheck disable=SC2086
+        values="$(jq -c '. as $o | reduce $ARGS.positional[] as $n ({}; .[$n] = ($o[$n].value // ""))' --args $NAMES < "$json")"
+        missing="$(jq -r 'to_entries[] | select(.value == "" or (.value | type) != "string") | .key' <<< "$values")"
+        if [ -n "$missing" ]; then
+          echo "::error::$dir の出力が無いか、文字列でない: $(echo $missing)"
+          exit 1
+        fi
+        echo "values=$values" >> "$GITHUB_OUTPUT"
+        echo "読んだ出力: $NAMES"

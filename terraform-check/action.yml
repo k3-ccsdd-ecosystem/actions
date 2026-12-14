@@ -1,6 +1,7 @@
 name: terraform-check
 description: infra の IaC を認証情報なしで静的に検査する（terraform fmt -check、init -backend=false と validate、tflint）。envs/ の下に環境が無ければ検査せずに合格する
 
+# 決まり: 認証情報を持たない job で動かす。製品のリポジトリの Terraform のコードを、AWS の認証なしで init（-backend=false）・validate・tflint にかける
 # 呼び出し側の job が持つもの: job の名前 iac-check（必須のステータスチェックの名前）、トリガー、permissions（contents: read）、
 # 製品のリポジトリの checkout（persist-credentials: false）。AWS の認証は要らない
 # 環境: <root>/envs/<環境>/ のうち *.tf を持つディレクトリ。モジュール: <root>/modules/<モジュール>/
@@ -21,6 +22,10 @@ inputs:
     description: tflint --init がプラグインを GitHub から取得するときのトークン（API の回数制限を避ける）。呼び出し側が github.token を渡す
     required: false
     default: ""
+  expect-environment:
+    description: 空でなければ、この名前の環境が envs/ の下にあることを確かめ、無いか名前の形が違えば検査の前に失敗する（手入力の環境の名前を、environment を参照する job の前に確かめるため）
+    required: false
+    default: ""
 
 outputs:
   environments:
@@ -34,6 +39,8 @@ runs:
       id: envs
       shell: bash
       working-directory: ${{ inputs.root }}
+      env:
+        EXPECT: ${{ inputs.expect-environment }}
       run: |
         envs=()
         for d in envs/*/; do
@@ -41,6 +48,12 @@ runs:
           compgen -G "${d}*.tf" > /dev/null || continue
           envs+=("$(basename "$d")")
         done
+        if [ -n "$EXPECT" ]; then
+          if [[ ! "$EXPECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || [[ ! " ${envs[*]} " == *" $EXPECT "* ]]; then
+            echo "::error::環境 $EXPECT が envs/ の下に無い（名前は小文字・数字・_・-。ある環境: ${envs[*]:-なし}）"
+            exit 1
+          fi
+        fi
         json="$(printf '%s\n' "${envs[@]}" | jq -R 'select(length > 0)' | jq -sc .)"
         echo "environments=$json" >> "$GITHUB_OUTPUT"
         echo "count=${#envs[@]}" >> "$GITHUB_OUTPUT"

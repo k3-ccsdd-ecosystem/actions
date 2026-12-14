@@ -1,6 +1,7 @@
 name: terraform-plan
 description: infra の環境ごとに terraform plan を実行し、要約（追加・変更・削除の件数とリソースのアドレス）を実行の要約（Summary）と PR のコメントに出す。値は出さない。envs/ の下に環境が無ければ何もせずに合格する
 
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定） だけ。Terraform のコードは infra リポジトリの同じリポジトリのブランチのもの（呼び出し側の if でフォークを除く）
 # 呼び出し側の job が持つもの: job の名前（ci.yml では plan。必須のステータスチェックの名前）、トリガー、job の if（同じリポジトリのブランチからの PR だけ）、
 # permissions（contents: read、id-token: write、PR にコメントするなら pull-requests: write）、製品のリポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける）。この部品は認証をしない

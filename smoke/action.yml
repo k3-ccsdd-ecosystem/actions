@@ -1,6 +1,7 @@
 name: smoke
 description: 8-2 の「疎通の確認」の表の行ごとに、IaC の出力の URL とパスへ GET を送り、応答の状態コードが期待する応答と同じかを確かめる（ヘルスチェック、代表画面、代表 API）
 
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定） と curl だけ
 # 呼び出し側の job が持つもの: job の名前 smoke、トリガー（手動）、needs（deploy-fe と deploy-be）、
 # permissions（contents: read、id-token: write）、製品の infra リポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける。IaC の出力を読むだけ）。この部品は認証をしない
