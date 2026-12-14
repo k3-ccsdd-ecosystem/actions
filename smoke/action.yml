@@ -118,8 +118,14 @@ runs:
         terraform -chdir="$dir" output -json > "$json"
 
         # 見出しに「疎通の確認」を含む節の最初の表を、列の名前で読む（確認、URL の出力、パス、期待する応答）
+        # パスのセルは、バッククォートで囲んだ部分があればその中身を、無ければ全角の「（」より前を読む（例: `/todos`（API-1） → /todos）
         rows="$(awk -F '|' '
           function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); gsub(/`/, "", s); return s }
+          function path_of(s,   p) {
+            if (match(s, /`[^`]+`/)) return trim(substr(s, RSTART + 1, RLENGTH - 2))
+            p = index(s, "（"); if (p) s = substr(s, 1, p - 1)
+            return trim(s)
+          }
           /^#/ { if (found) exit; in_section = ($0 ~ /疎通の確認/); next }
           in_section && /^\|/ {
             found = 1
@@ -131,7 +137,7 @@ runs:
               header = 1; next
             }
             if ($0 ~ /^[ \t|:-]+$/) next
-            print trim($c_name) "\t" trim($c_out) "\t" trim($c_path) "\t" trim($c_exp)
+            print trim($c_name) "\t" trim($c_out) "\t" path_of($c_path) "\t" trim($c_exp)
             next
           }
           in_section && found && !/^\|/ { exit }
