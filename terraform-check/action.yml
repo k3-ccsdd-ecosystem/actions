@@ -86,7 +86,7 @@ runs:
           echo "::warning::.tflint.hcl が無いため、tflint を既定の規則で実行する"
         fi
 
-        mapfile -t envs < <(jq -r '.[]' <<< "$ENVIRONMENTS")
+        mapfile -t envs < <(jq -r '.[]' <<< "$ENVIRONMENTS" | tr -d '\r')
         for e in "${envs[@]}"; do
           dir="envs/$e"
           echo "::group::$dir"
