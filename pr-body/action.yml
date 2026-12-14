@@ -41,13 +41,50 @@ runs:
         fi
         echo "stage=$stages" >> "$GITHUB_OUTPUT"
         echo "Issue #$number（段階 $stages）"
+    # PR を出す先が作業ブランチ stage-<n> でなく（例: main に出す IaC の実装の PR）、リモートに stage-<n> があるときは、
+    # その先端を取り出し、ID の定義も読ませる（core の docs/reference/process/gates.md の「実装の PR の本文の検査」）
+    - name: 作業ブランチ stage-<n> を取り出す（PR を出す先が作業ブランチでないとき）
+      id: defs
+      working-directory: ${{ inputs.root }}
+      shell: bash
+      env:
+        STAGE: ${{ steps.issue.outputs.stage }}
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        branch="stage-$STAGE"
+        if [ "$BASE_REF" = "$branch" ]; then
+          echo "PR を出す先が $branch のため、PR の木の定義だけを使う"
+          exit 0
+        fi
+        help="$(node .ccsdd/gate-checker/dist/gate-check.mjs --help)"
+        if ! grep -q -- '--defs-root' <<< "$help"; then
+          echo "::warning::製品の gate-checker が --defs-root を持たない（core への追従の前）ため、$branch の定義を読まない"
+          exit 0
+        fi
+        rc=0
+        git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null || rc=$?
+        if [ "$rc" -eq 2 ]; then
+          echo "リモートに $branch が無いため、PR の木の定義だけを使う"
+          exit 0
+        elif [ "$rc" -ne 0 ]; then
+          echo "::error::リモートの $branch の有無を確かめられない（git ls-remote の終了コード $rc）"
+          exit 1
+        fi
+        git fetch --quiet --no-tags --depth=1 origin "refs/heads/$branch"
+        dir="$RUNNER_TEMP/defs-$branch"
+        git worktree add --quiet --detach "$dir" FETCH_HEAD
+        echo "root=$dir" >> "$GITHUB_OUTPUT"
+        echo "$branch（$(git rev-parse --short FETCH_HEAD)）の定義も使う"
     - name: PR の本文を検査する（gate-check --pr-body）
       working-directory: ${{ inputs.root }}
       shell: bash
       env:
         BODY: ${{ github.event.pull_request.body }}
         STAGE: ${{ steps.issue.outputs.stage }}
+        DEFS_ROOT: ${{ steps.defs.outputs.root }}
       run: |
         printf '%s\n' "$BODY" | tr -d '\r' > "$RUNNER_TEMP/pr-body.md"
+        defs=()
+        if [ -n "$DEFS_ROOT" ]; then defs=(--defs-root "$DEFS_ROOT"); fi
         node .ccsdd/gate-checker/dist/gate-check.mjs --stage "$STAGE" --root . \
-          --pr-body "$RUNNER_TEMP/pr-body.md" --issue "$RUNNER_TEMP/issue.json"
+          --pr-body "$RUNNER_TEMP/pr-body.md" --issue "$RUNNER_TEMP/issue.json" "${defs[@]}"
