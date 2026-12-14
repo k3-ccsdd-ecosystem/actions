@@ -1,0 +1,147 @@
+name: smoke
+description: 8-2 の「疎通の確認」の表の行ごとに、IaC の出力の URL とパスへ GET を送り、応答の状態コードが期待する応答と同じかを確かめる（ヘルスチェック、代表画面、代表 API）
+
+# 呼び出し側の job が持つもの: job の名前 smoke、トリガー（手動）、needs（deploy-fe と deploy-be）、
+# permissions（contents: read、id-token: write）、製品の infra リポジトリの checkout（persist-credentials: false）、
+# AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける。IaC の出力を読むだけ）。この部品は認証をしない
+# 表の列: 確認、URL の出力（envs/<環境>/ の output の名前）、パス、期待する応答（先頭の 3 桁の数字を状態コードとして読む）
+inputs:
+  root:
+    description: 製品の infra リポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  environment:
+    description: 確かめる環境の名前（envs/<環境>）
+    required: true
+  state-bucket:
+    description: state の S3 バケットの名前。init の -backend-config=bucket=... に渡す（呼び出し側が secret から渡す）
+    required: true
+  table:
+    description: 疎通の確認の表を持つ文書（root からの相対パス）。見出し「疎通の確認」の後の最初の表を読む
+    required: false
+    default: docs/08-infra/environments.md
+  attempts:
+    description: 1 つの確認で、期待する状態コードになるまで試す回数
+    required: false
+    default: "10"
+  interval-seconds:
+    description: 試す間隔（秒）
+    required: false
+    default: "15"
+  terraform-version:
+    description: 使う Terraform の版（hashicorp/setup-terraform の terraform_version）
+    required: false
+    default: 1.14.7
+
+outputs:
+  result:
+    description: すべての確認が合格なら pass、そうでなければ fail
+    value: ${{ steps.smoke.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: 入力を確かめる
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        TABLE: ${{ inputs.table }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        INTERVAL: ${{ inputs.interval-seconds }}
+      run: |
+        if [[ ! "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || ! compgen -G "envs/$ENVIRONMENT/*.tf" > /dev/null; then
+          echo "::error::環境 $ENVIRONMENT が envs/ の下に無い（名前は小文字・数字・_・-）"
+          exit 1
+        fi
+        if [ ! -f "$TABLE" ]; then
+          echo "::error file=$TABLE::疎通の確認の表を持つ文書が無い"
+          exit 1
+        fi
+        if [[ ! "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || [[ ! "$INTERVAL" =~ ^[0-9]+$ ]]; then
+          echo "::error::attempts は 1 以上、interval-seconds は 0 以上の整数にする"
+          exit 1
+        fi
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+    - name: 疎通を確かめる
+      id: smoke
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        STATE_BUCKET: ${{ inputs.state-bucket }}
+        TABLE: ${{ inputs.table }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        INTERVAL: ${{ inputs.interval-seconds }}
+      run: |
+        echo "::add-mask::$STATE_BUCKET"
+        dir="envs/$ENVIRONMENT"
+        json="$RUNNER_TEMP/outputs-smoke.json"
+        trap 'rm -f "$json"' EXIT
+        terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" > /dev/null
+        terraform -chdir="$dir" output -json > "$json"
+
+        # 見出しに「疎通の確認」を含む節の最初の表を、列の名前で読む（確認、URL の出力、パス、期待する応答）
+        rows="$(awk -F '|' '
+          function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); gsub(/`/, "", s); return s }
+          /^#/ { if (found) exit; in_section = ($0 ~ /疎通の確認/); next }
+          in_section && /^\|/ {
+            found = 1
+            if (!header) {
+              for (i = 2; i < NF; i++) {
+                h = trim($i)
+                if (h == "確認") c_name = i; else if (h == "URL の出力") c_out = i; else if (h == "パス") c_path = i; else if (h == "期待する応答") c_exp = i
+              }
+              header = 1; next
+            }
+            if ($0 ~ /^[ \t|:-]+$/) next
+            print trim($c_name) "\t" trim($c_out) "\t" trim($c_path) "\t" trim($c_exp)
+            next
+          }
+          in_section && found && !/^\|/ { exit }
+          END { if (!c_name || !c_out || !c_path || !c_exp) print "ERROR\tcolumns" }' "$TABLE")"
+        if [ -z "$rows" ] || grep -q '^ERROR' <<< "$rows"; then
+          echo "::error file=$TABLE::「疎通の確認」の表（列: 確認、URL の出力、パス、期待する応答）が読めない"
+          exit 1
+        fi
+
+        summary="$RUNNER_TEMP/smoke-summary.md"
+        printf '## 疎通の確認: `%s`\n\n| 確認 | URL | 期待する状態コード | 応答 | 結果 |\n|---|---|---|---|---|\n' "$dir" > "$summary"
+        failures=0
+        while IFS=$'\t' read -r name output path expected_text; do
+          expected="$(grep -oE '[1-5][0-9]{2}' <<< "$expected_text" | head -n 1 || true)"
+          base="$(jq -r --arg n "$output" '.[$n].value // empty' "$json")"
+          if [ -z "$expected" ] || [ -z "$base" ] || [[ ! "$base" =~ ^https?:// ]]; then
+            echo "::error file=$TABLE::$name: 出力 $output の URL か、期待する応答の状態コードが読めない"
+            printf '| %s | — | %s | — | 不合格（表か出力が読めない） |\n' "$name" "${expected:-—}" >> "$summary"
+            failures=$((failures + 1))
+            continue
+          fi
+          [[ "$path" == /* ]] || path="/$path"
+          url="${base%/}$path"
+          code=""
+          for ((i = 1; i <= ATTEMPTS; i++)); do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$url" || true)"
+            [ "$code" = "$expected" ] && break
+            [ "$i" -lt "$ATTEMPTS" ] && sleep "$INTERVAL"
+          done
+          if [ "$code" = "$expected" ]; then
+            result="合格"
+          else
+            result="不合格"
+            failures=$((failures + 1))
+            echo "::error::$name: $url の状態コードが $code（期待: $expected）"
+          fi
+          echo "$name: $url → $code（期待: $expected）$result"
+          printf '| %s | %s | %s | %s | %s |\n' "$name" "$url" "$expected" "$code" "$result" >> "$summary"
+        done <<< "$rows"
+        cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        if [ "$failures" -eq 0 ]; then
+          echo "result=pass" >> "$GITHUB_OUTPUT"
+        else
+          echo "result=fail" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi

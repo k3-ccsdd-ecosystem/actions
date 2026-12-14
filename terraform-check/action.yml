@@ -1,0 +1,115 @@
+name: terraform-check
+description: infra の IaC を認証情報なしで静的に検査する（terraform fmt -check、init -backend=false と validate、tflint）。envs/ の下に環境が無ければ検査せずに合格する
+
+# 呼び出し側の job が持つもの: job の名前 iac-check（必須のステータスチェックの名前）、トリガー、permissions（contents: read）、
+# 製品のリポジトリの checkout（persist-credentials: false）。AWS の認証は要らない
+# 環境: <root>/envs/<環境>/ のうち *.tf を持つディレクトリ。モジュール: <root>/modules/<モジュール>/
+inputs:
+  root:
+    description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  terraform-version:
+    description: 使う Terraform の版（hashicorp/setup-terraform の terraform_version）
+    required: false
+    default: 1.14.7
+  tflint-version:
+    description: 使う TFLint の版（terraform-linters/setup-tflint の tflint_version）
+    required: false
+    default: v0.66.0
+  github-token:
+    description: tflint --init がプラグインを GitHub から取得するときのトークン（API の回数制限を避ける）。呼び出し側が github.token を渡す
+    required: false
+    default: ""
+
+outputs:
+  environments:
+    description: 検査した環境の名前の JSON 配列（例 ["dev"]）。環境が無ければ []
+    value: ${{ steps.envs.outputs.environments }}
+
+runs:
+  using: composite
+  steps:
+    - name: envs/ の下の環境を数える
+      id: envs
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      run: |
+        envs=()
+        for d in envs/*/; do
+          [ -d "$d" ] || continue
+          compgen -G "${d}*.tf" > /dev/null || continue
+          envs+=("$(basename "$d")")
+        done
+        json="$(printf '%s\n' "${envs[@]}" | jq -R 'select(length > 0)' | jq -sc .)"
+        echo "environments=$json" >> "$GITHUB_OUTPUT"
+        echo "count=${#envs[@]}" >> "$GITHUB_OUTPUT"
+        if [ "${#envs[@]}" -eq 0 ]; then
+          echo "::notice::envs/ の下に環境（*.tf を持つディレクトリ）が無いため、IaC の検査をしない"
+        else
+          echo "環境: ${envs[*]}"
+        fi
+    - if: steps.envs.outputs.count != '0'
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+    - if: steps.envs.outputs.count != '0'
+      uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+      with:
+        tflint_version: ${{ inputs.tflint-version }}
+    - name: 整形、backend なしの初期化と検証、tflint
+      if: steps.envs.outputs.count != '0'
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENTS: ${{ steps.envs.outputs.environments }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        errors=0
+        fail() {
+          echo "::error file=$1::$2"
+          errors=$((errors + 1))
+        }
+        dirs=(envs)
+        [ -d modules ] && dirs+=(modules)
+        if ! terraform fmt -check -recursive -diff "${dirs[@]}"; then
+          fail "${dirs[0]}" "terraform fmt -check が不合格。terraform fmt -recursive で整形する"
+        fi
+
+        config=()
+        if [ -f .tflint.hcl ]; then
+          # --chdir の後の相対パスは移った先から解決されるため、絶対パスで渡す
+          config=(--config="$PWD/.tflint.hcl")
+          tflint --init "${config[@]}"
+        else
+          echo "::warning::.tflint.hcl が無いため、tflint を既定の規則で実行する"
+        fi
+
+        mapfile -t envs < <(jq -r '.[]' <<< "$ENVIRONMENTS" | tr -d '\r')
+        for e in "${envs[@]}"; do
+          dir="envs/$e"
+          echo "::group::$dir"
+          if ! terraform -chdir="$dir" init -backend=false -input=false -no-color; then
+            fail "$dir" "terraform init -backend=false が失敗した"
+          elif ! terraform -chdir="$dir" validate -no-color; then
+            fail "$dir" "terraform validate が不合格"
+          fi
+          if ! tflint --chdir="$dir" "${config[@]}" --call-module-type=local; then
+            fail "$dir" "tflint が不合格"
+          fi
+          echo "::endgroup::"
+        done
+
+        for d in modules/*/; do
+          [ -d "$d" ] || continue
+          compgen -G "${d}*.tf" > /dev/null || continue
+          echo "::group::${d%/}"
+          if ! tflint --chdir="${d%/}" "${config[@]}"; then
+            fail "${d%/}" "tflint が不合格"
+          fi
+          echo "::endgroup::"
+        done
+
+        echo "環境: ${#envs[@]} 個、不合格: ${errors} 件"
+        [ "$errors" -eq 0 ]

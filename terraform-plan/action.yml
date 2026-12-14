@@ -1,0 +1,147 @@
+name: terraform-plan
+description: infra の環境ごとに terraform plan を実行し、要約（追加・変更・削除の件数とリソースのアドレス）を実行の要約（Summary）と PR のコメントに出す。値は出さない。envs/ の下に環境が無ければ何もせずに合格する
+
+# 呼び出し側の job が持つもの: job の名前（ci.yml では plan。必須のステータスチェックの名前）、トリガー、job の if（同じリポジトリのブランチからの PR だけ）、
+# permissions（contents: read、id-token: write、PR にコメントするなら pull-requests: write）、製品のリポジトリの checkout（persist-credentials: false）、
+# AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける）。この部品は認証をしない
+# plan の全文は実行のログに出る。PR と Summary には要約だけを出す。plan のファイルと JSON は実行の一時ディレクトリに置き、最後に消す
+inputs:
+  root:
+    description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  environments:
+    description: plan する環境の名前（空白区切り）。空なら envs/ の下の全環境
+    required: false
+    default: ""
+  state-bucket:
+    description: state の S3 バケットの名前。init の -backend-config=bucket=... に渡す（呼び出し側が secret から渡す）
+    required: false
+    default: ""
+  github-token:
+    description: PR に要約をコメントするトークン。pull_request のときだけ使う。空ならコメントしない
+    required: false
+    default: ""
+  terraform-version:
+    description: 使う Terraform の版（hashicorp/setup-terraform の terraform_version）
+    required: false
+    default: 1.14.7
+
+outputs:
+  changed:
+    description: どれかの環境に変更（追加・変更・削除）があれば true
+    value: ${{ steps.plan.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: plan する環境を決める
+      id: envs
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        REQUESTED: ${{ inputs.environments }}
+      run: |
+        envs=()
+        if [ -n "$REQUESTED" ]; then
+          for e in $REQUESTED; do
+            if [[ ! "$e" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || ! compgen -G "envs/$e/*.tf" > /dev/null; then
+              echo "::error::環境 $e が envs/ の下に無い（名前は小文字・数字・_・-）"
+              exit 1
+            fi
+            envs+=("$e")
+          done
+        else
+          for d in envs/*/; do
+            [ -d "$d" ] || continue
+            compgen -G "${d}*.tf" > /dev/null || continue
+            envs+=("$(basename "$d")")
+          done
+        fi
+        echo "list=${envs[*]}" >> "$GITHUB_OUTPUT"
+        echo "count=${#envs[@]}" >> "$GITHUB_OUTPUT"
+        if [ "${#envs[@]}" -eq 0 ]; then
+          echo "::notice::envs/ の下に環境（*.tf を持つディレクトリ）が無いため、plan しない"
+        fi
+    - if: steps.envs.outputs.count != '0'
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+    - name: 環境ごとに plan し、要約を作る
+      id: plan
+      if: steps.envs.outputs.count != '0'
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        ENVIRONMENTS: ${{ steps.envs.outputs.list }}
+        STATE_BUCKET: ${{ inputs.state-bucket }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_REPO: ${{ github.repository }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [ -z "$STATE_BUCKET" ]; then
+          echo "::error::state-bucket が空。呼び出し側が secret（TF_STATE_BUCKET）を渡しているかを確かめる"
+          exit 1
+        fi
+        echo "::add-mask::$STATE_BUCKET"
+        marker="<!-- ccsdd:terraform-plan -->"
+        summary="$RUNNER_TEMP/plan-summary.md"
+        printf '%s\n## terraform plan の要約\n\n' "$marker" > "$summary"
+        errors=0
+        changed=false
+        for e in $ENVIRONMENTS; do
+          dir="envs/$e"
+          planfile="$RUNNER_TEMP/plan-$e.tfplan"
+          echo "::group::$dir の init と plan"
+          ok=true
+          terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" || ok=false
+          if $ok; then
+            terraform -chdir="$dir" plan -input=false -no-color -out="$planfile" || ok=false
+          fi
+          echo "::endgroup::"
+          printf '### `%s`\n\n' "$dir" >> "$summary"
+          if ! $ok; then
+            echo "::error file=$dir::terraform init か plan が失敗した。全文は実行のログにある"
+            printf 'plan が失敗した。全文は実行のログにある。\n\n' >> "$summary"
+            errors=$((errors + 1))
+            rm -f "$planfile"
+            continue
+          fi
+          # 値（before / after）は読まず、アドレスと操作だけを取り出す
+          terraform -chdir="$dir" show -json "$planfile" \
+            | jq -r '.resource_changes // [] | .[]
+                | (.change.actions | join(",")) as $a
+                | select($a != "no-op" and $a != "read")
+                | [(if $a == "create" then "追加" elif $a == "update" then "変更" elif $a == "delete" then "削除" else "置き換え" end), (.address | gsub("`"; ""))]
+                | @tsv' > "$RUNNER_TEMP/plan-$e.tsv"
+          rm -f "$planfile"
+          add=$(awk -F '\t' '$1 == "追加" || $1 == "置き換え"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
+          chg=$(awk -F '\t' '$1 == "変更"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
+          del=$(awk -F '\t' '$1 == "削除" || $1 == "置き換え"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
+          printf '追加 %d、変更 %d、削除 %d（置き換えは追加と削除の両方に数える）\n\n' "$add" "$chg" "$del" >> "$summary"
+          if [ -s "$RUNNER_TEMP/plan-$e.tsv" ]; then
+            changed=true
+            printf '| 操作 | アドレス |\n|---|---|\n' >> "$summary"
+            awk -F '\t' '{ printf "| %s | `%s` |\n", $1, $2 }' "$RUNNER_TEMP/plan-$e.tsv" >> "$summary"
+            printf '\n' >> "$summary"
+          fi
+          rm -f "$RUNNER_TEMP/plan-$e.tsv"
+        done
+        printf 'plan の全文: %s\n' "$RUN_URL" >> "$summary"
+        cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$GH_TOKEN" ] && [ -n "$PR_NUMBER" ]; then
+          # 前の実行のコメント（先頭が marker）があれば書き換え、無ければ足す
+          id="$(gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F "body=@$summary" --jq .html_url
+          else
+            gh api -X POST "repos/$GH_REPO/issues/$PR_NUMBER/comments" -F "body=@$summary" --jq .html_url
+          fi
+        fi
+        [ "$errors" -eq 0 ]
