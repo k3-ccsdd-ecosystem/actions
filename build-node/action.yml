@@ -1,0 +1,160 @@
+name: build-node
+description: 入力記録で固定した Node.js のリポジトリ（fe か be）のコミットを取り出してビルドし、配布物（tar.gz）を artifact に上げる。認証情報を持たない job で動かす
+
+# 決まり: この部品は製品のコードとその依存（npm パッケージの install スクリプトを含む）を実行する。
+# 呼び出し側の job は permissions を contents: read だけにし、environment、id-token: write、AWS の認証、secret を持たせない（actions の README の「認証情報と第三者のコード」）
+# 呼び出し側の job が持つもの: job の名前（build-fe、build-be）、トリガー、permissions（contents: read）、製品の infra リポジトリの checkout（persist-credentials: false）
+# 前提: 取り出すリポジトリは公開（呼び出し側の github.token で取り出す）。配布物は公開のコードの生成物で、秘密の値を含めない（build-env にも秘密を渡さない）
+# artifact の名前は <name>-<コミット>。デプロイの部品は同じ名前で取り出す
+inputs:
+  root:
+    description: 製品の infra リポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  inputs-record:
+    description: 入力記録（root からの相対パス）。「固定する参照先」の表から、input-id の行のリポジトリとコミットを読む
+    required: false
+    default: docs/07-nfr/inputs.md
+  input-id:
+    description: 入力記録の「入力」の小項目 ID（fe は 6-3、be は 5-7）
+    required: true
+  name:
+    description: 配布物の名前（fe か be など。小文字・数字・-）。artifact の名前の接頭辞になる
+    required: true
+  package:
+    description: 配布物の作り方。build-output は build-directory の中身、app は実行に要らない依存を除いたリポジトリ全体（.git と .env 系を除く）
+    required: true
+  build-directory:
+    description: package が build-output のときのビルドの出力のディレクトリ（取り出したリポジトリのルートからの相対パス）
+    required: false
+    default: dist
+  build-env:
+    description: npm run build に渡す環境変数（1 行に 1 つ、<名前>=<値>）。秘密の値を渡さない
+    required: false
+    default: ""
+  node-version:
+    description: ビルドに使う Node.js の版
+    required: false
+    default: "24"
+  retention-days:
+    description: artifact の保持日数。ロールバックの再実行（Re-run all jobs）はビルドからやり直すため短くてよい
+    required: false
+    default: "1"
+
+outputs:
+  repository:
+    description: ビルドしたリポジトリ（<組織>/<リポジトリ>）
+    value: ${{ steps.source.outputs.repository }}
+  commit:
+    description: ビルドしたコミット（40 桁）
+    value: ${{ steps.source.outputs.commit }}
+  artifact:
+    description: 上げた artifact の名前（<name>-<コミット>）
+    value: ${{ steps.source.outputs.artifact }}
+
+runs:
+  using: composite
+  steps:
+    - name: 入力を確かめ、入力記録からリポジトリとコミットを読む
+      id: source
+      shell: bash
+      working-directory: ${{ inputs.root }}
+      env:
+        RECORD: ${{ inputs.inputs-record }}
+        INPUT_ID: ${{ inputs.input-id }}
+        NAME: ${{ inputs.name }}
+        PACKAGE: ${{ inputs.package }}
+        BUILD_ENV: ${{ inputs.build-env }}
+      run: |
+        if [[ ! "$NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+          echo "::error::name は小文字・数字・- にする"
+          exit 1
+        fi
+        if [ "$PACKAGE" != "build-output" ] && [ "$PACKAGE" != "app" ]; then
+          echo "::error::package は build-output か app にする"
+          exit 1
+        fi
+        while IFS= read -r line; do
+          [ -z "$line" ] && continue
+          if [[ ! "$line" =~ ^[A-Z_][A-Z0-9_]*=.+$ ]]; then
+            echo "::error::build-env の行は <名前>=<値> にする（値は空にしない）: ${line%%=*}"
+            exit 1
+          fi
+        done <<< "$BUILD_ENV"
+        if [ ! -f "$RECORD" ]; then
+          echo "::error file=$RECORD::入力記録が無い"
+          exit 1
+        fi
+        # 「固定する参照先」の表の行のうち、「入力」が「<input-id> 」で始まる最初の行（列: 入力、リポジトリ、パス、コミット、…）
+        row="$(awk -F '|' -v id="$INPUT_ID" '
+          /^## / { in_table = ($0 ~ /^## 固定する参照先/) }
+          in_table && /^\|/ {
+            name = $2; gsub(/^[ \t]+|[ \t]+$/, "", name)
+            if (index(name, id " ") == 1) {
+              repo = $3; commit = $5
+              gsub(/[ \t`]/, "", repo); gsub(/[ \t`]/, "", commit)
+              print repo " " commit
+              exit
+            }
+          }' "$RECORD")"
+        repo="${row%% *}"
+        commit="${row##* }"
+        if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error file=$RECORD::入力 $INPUT_ID の行のリポジトリかコミット（40 桁）が読めない"
+          exit 1
+        fi
+        {
+          echo "repository=$repo"
+          echo "commit=$commit"
+          echo "artifact=$NAME-$commit"
+        } >> "$GITHUB_OUTPUT"
+        echo "ビルドの対象: $repo $commit（入力 $INPUT_ID）"
+    - name: 固定したコミットを取り出す
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ steps.source.outputs.repository }}
+        ref: ${{ steps.source.outputs.commit }}
+        path: .ccsdd-build/${{ inputs.name }}
+        persist-credentials: false
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: ビルドし、配布物を作る
+      shell: bash
+      working-directory: .ccsdd-build/${{ inputs.name }}
+      env:
+        PACKAGE: ${{ inputs.package }}
+        BUILD_DIRECTORY: ${{ inputs.build-directory }}
+        BUILD_ENV: ${{ inputs.build-env }}
+        ARCHIVE: ${{ runner.temp }}/${{ steps.source.outputs.artifact }}.tgz
+      run: |
+        # 値は評価せずにそのまま環境変数にする
+        while IFS= read -r line; do
+          [ -n "$line" ] && export "$line"
+        done <<< "$BUILD_ENV"
+        npm ci
+        npm run build
+        if [ "$PACKAGE" = "build-output" ]; then
+          if [ ! -d "$BUILD_DIRECTORY" ]; then
+            echo "::error::ビルドの出力 $BUILD_DIRECTORY が無い"
+            exit 1
+          fi
+          tar -czf "$ARCHIVE" -C "$BUILD_DIRECTORY" .
+        else
+          npm prune --omit=dev
+          tar -czf "$ARCHIVE" --exclude=.git --exclude=.env --exclude='.env.*' .
+        fi
+        # .git（取り出しの設定）と .env 系が配布物に入っていないことを確かめる
+        if tar -tzf "$ARCHIVE" | grep -qE '(^|/)\.git(/|$)|(^|/)\.env(\.|$)'; then
+          echo "::error::配布物に .git か .env 系のファイルが入っている"
+          exit 1
+        fi
+        echo "配布物: $(du -h "$ARCHIVE" | cut -f1)"
+    - name: 配布物を artifact に上げる
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.source.outputs.artifact }}
+        path: ${{ runner.temp }}/${{ steps.source.outputs.artifact }}.tgz
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true
