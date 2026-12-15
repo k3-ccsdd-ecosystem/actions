@@ -1,0 +1,1 @@
+{"data":{"actor":{"account":null}},"errors":[{"message":"Account 1234567 is not authorized for this request","path":["actor","account"]},{"message":"NRQL Syntax Error: Error at line 1 position 8"}]}

@@ -1,0 +1,194 @@
+name: k6-run
+description: 段階 10 の試験を k6 で行う。検査のモード（check）はスクリプトの決まりと負荷の上限を確かめ、実行のモード（run）は同じ検査の後に試験を実行して結果の行（ccsdd-result）を出す。どちらも認証情報を持たない job で動かす
+
+# 決まり: この部品は製品のスクリプト（k6 の JavaScript）を k6 で動かす（k6 inspect も初期化のコードを実行する）。
+# 呼び出し側の job は permissions を contents: read だけにし、environment、id-token: write、AWS の認証、secret を持たせない（actions の README の「認証情報と第三者のコード」）
+# 呼び出し側の job が持つもの: 製品の infra リポジトリの checkout（persist-credentials: false）。試験のファイルは、ref か、リモートの stage-branch の先端か、取り出したコミットから読む
+# k6 は grafana/setup-k6-action（SHA で固定）で k6-version の版を入れ、バイナリの SHA-256 を k6-sha256 と比べてから使う（setup-k6-action は取得したバイナリを検証しない）。
+# k6 は AGPL-3.0。この部品は k6 を同梱も改変もせず、runner が実行のたびに取得して使うだけ
+inputs:
+  mode:
+    description: check（検査だけ。承認の前の job）か run（検査の後に試験を実行する。承認の後の job）
+    required: true
+  test:
+    description: integration（外部結合試験。integration.js）か load（負荷試験。load/<scenario>.js）
+    required: true
+  scenario:
+    description: test が load のときの TST の ID（例 TST-3）。integration では渡さない
+    required: false
+    default: ""
+  root:
+    description: 製品の infra リポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  directory:
+    description: 試験のファイル（integration.js、load.md、load/、inputs.md）を持つディレクトリ（root からの相対パス）
+    required: false
+    default: docs/10-system-test
+  stage-branch:
+    description: 試験のファイルを読む作業ブランチ。ref が空で、リモートにこのブランチがあれば、その先端から読む。無ければ取り出したコミットから読む。空なら常に取り出したコミットから読む
+    required: false
+    default: stage-10
+  ref:
+    description: 試験のファイルを読むコミット（40 桁）。run の job には、check の job の出力 ref を渡し、承認の前に検査したものと同じファイルで試験する
+    required: false
+    default: ""
+  fe-url:
+    description: スクリプトに環境変数 FE_URL で渡す FE の URL（mode が run のときは必須）
+    required: false
+    default: ""
+  be-url:
+    description: スクリプトに環境変数 BE_URL で渡す BE の URL（mode が run のときは必須）
+    required: false
+    default: ""
+  run-id:
+    description: スクリプトに環境変数 RUN_ID で渡す実行の ID（試験のデータのマーカー ccsdd-test <RUN_ID> に使う）
+    required: false
+    default: ${{ github.run_id }}-${{ github.run_attempt }}
+  fe-input-id:
+    description: 結果の行の fe のコミットを読む、inputs.md の「固定する参照先」の入力の小項目 ID
+    required: false
+    default: "6-4"
+  be-input-id:
+    description: 結果の行の be のコミットを読む、inputs.md の「固定する参照先」の入力の小項目 ID
+    required: false
+    default: "4-5"
+  k6-version:
+    description: 入れる k6 の版（v を付けない）。変えるときは k6-sha256 も変える
+    required: false
+    default: "2.4.0"
+  k6-sha256:
+    description: k6-version の linux-amd64 のバイナリ（リリースの k6-v<版>-linux-amd64.tar.gz の中の k6）の SHA-256
+    required: false
+    default: e24c0e749aa5f72ef9bcbf59d137188bb30e0ccd15d7aa4aeac35bda17ce603e
+
+outputs:
+  ref:
+    description: 試験のファイルを読んだコミット（40 桁）
+    value: ${{ steps.source.outputs.ref }}
+  violations:
+    description: 検査の違反の JSON の配列（[{"code", "message"}]。違反が無ければ []）
+    value: ${{ steps.check.outputs.violations }}
+  max-vus:
+    description: k6 inspect --execution-requirements の maxVUs
+    value: ${{ steps.check.outputs.max-vus }}
+  total-seconds:
+    description: k6 inspect --execution-requirements の totalDuration（gracefulStop を含む）を秒にしたもの
+    value: ${{ steps.check.outputs.total-seconds }}
+  scenarios:
+    description: checks{tst:<ID>} に rate==1 のしきい値を持つ TST の ID の JSON の配列
+    value: ${{ steps.check.outputs.scenarios }}
+  nrql-query:
+    description: test が load のとき、load.md の「シナリオ」の表の scenario の行の計測の NRQL
+    value: ${{ steps.check.outputs.nrql-query }}
+  nrql-count-query:
+    description: test が load のとき、同じ行の件数の NRQL
+    value: ${{ steps.check.outputs.nrql-count-query }}
+  nrql-condition:
+    description: test が load のとき、同じ行の合格の条件（空白を除いた形。例 <=1）
+    value: ${{ steps.check.outputs.nrql-condition }}
+  nrql-resources:
+    description: test が load のとき、「リソース使用量」の表の JSON の配列（[{"name", "query"}]）
+    value: ${{ steps.check.outputs.nrql-resources }}
+  result:
+    description: mode が run のとき、pass、fail、error のどれか
+    value: ${{ steps.run.outputs.result }}
+  result-line:
+    description: mode が run のとき、結果の行の JSON（接頭辞 ccsdd-result を除いたもの）
+    value: ${{ steps.run.outputs.result-line }}
+  exit-code:
+    description: mode が run のとき、k6 の終了コード
+    value: ${{ steps.run.outputs.exit-code }}
+  start-ms:
+    description: mode が run のとき、k6 の実行の開始の時刻（ミリ秒の Unix 時刻）
+    value: ${{ steps.run.outputs.start-ms }}
+  end-ms:
+    description: mode が run のとき、k6 の実行の終了の時刻（ミリ秒の Unix 時刻）
+    value: ${{ steps.run.outputs.end-ms }}
+  requests:
+    description: mode が run のとき、k6 がタグ tst を付けて送った要求の数（load は scenario の分、integration は全シナリオの合計）
+    value: ${{ steps.run.outputs.requests }}
+  fe-commit:
+    description: mode が run のとき、inputs.md の fe のコミット（40 桁）
+    value: ${{ steps.run.outputs.fe-commit }}
+  be-commit:
+    description: mode が run のとき、inputs.md の be のコミット（40 桁）
+    value: ${{ steps.run.outputs.be-commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: 入力を確かめ、試験のファイルを取り出す
+      id: source
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        TEST: ${{ inputs.test }}
+        SCENARIO: ${{ inputs.scenario }}
+        ROOT: ${{ inputs.root }}
+        DIRECTORY: ${{ inputs.directory }}
+        STAGE_BRANCH: ${{ inputs.stage-branch }}
+        REF: ${{ inputs.ref }}
+        FE_URL_IN: ${{ inputs.fe-url }}
+        BE_URL_IN: ${{ inputs.be-url }}
+        RUN_ID_IN: ${{ inputs.run-id }}
+      run: bash "$ACTION_DIR/k6-run.sh" source
+    - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+      with:
+        k6-version: ${{ inputs.k6-version }}
+    - name: k6 のバイナリを確かめ、スクリプトと負荷の上限を検査する
+      id: check
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        TEST: ${{ inputs.test }}
+        SCENARIO: ${{ inputs.scenario }}
+        FE_URL_IN: ${{ inputs.fe-url }}
+        BE_URL_IN: ${{ inputs.be-url }}
+        RUN_ID_IN: ${{ inputs.run-id }}
+        K6_VERSION: ${{ inputs.k6-version }}
+        K6_SHA256: ${{ inputs.k6-sha256 }}
+        WORK: ${{ steps.source.outputs.work }}
+        SCRIPT: ${{ steps.source.outputs.script }}
+      run: bash "$ACTION_DIR/k6-run.sh" check
+    - name: 検査に違反があれば止める（試験を実行しない）
+      shell: bash
+      env:
+        VIOLATIONS: ${{ steps.check.outputs.violations }}
+      run: |
+        if [ "$VIOLATIONS" != "[]" ]; then
+          echo "::error::スクリプトか負荷の上限が決まりに反する（上の [<コード>] の行を見る）。試験を実行しない"
+          exit 1
+        fi
+    - name: k6 で試験を実行し、結果の行を出す
+      id: run
+      if: success() && inputs.mode == 'run'
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        TEST: ${{ inputs.test }}
+        SCENARIO: ${{ inputs.scenario }}
+        FE_URL_IN: ${{ inputs.fe-url }}
+        BE_URL_IN: ${{ inputs.be-url }}
+        RUN_ID_IN: ${{ inputs.run-id }}
+        FE_INPUT_ID: ${{ inputs.fe-input-id }}
+        BE_INPUT_ID: ${{ inputs.be-input-id }}
+        K6_VERSION: ${{ inputs.k6-version }}
+        K6_SHA256: ${{ inputs.k6-sha256 }}
+        WORK: ${{ steps.source.outputs.work }}
+        SCRIPT: ${{ steps.source.outputs.script }}
+        SRC_REF: ${{ steps.source.outputs.ref }}
+      run: bash "$ACTION_DIR/k6-run.sh" run
+    - name: 試験の結果が合格でなければ失敗にする
+      if: success() && inputs.mode == 'run'
+      shell: bash
+      env:
+        RESULT: ${{ steps.run.outputs.result }}
+      run: |
+        if [ "$RESULT" != pass ]; then
+          echo "::error::k6 の試験の結果が ${RESULT:-不明}（ログの ccsdd-result の行を見る）"
+          exit 1
+        fi

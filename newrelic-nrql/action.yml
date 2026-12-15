@@ -1,0 +1,89 @@
+name: newrelic-nrql
+description: 負荷試験の SLI の実測。NRQL に k6 の実行の時刻（SINCE と UNTIL）を足して New Relic の NerdGraph で実行し、件数が k6 の要求の数に届くまで待ってから、計測の値を合格の条件と比べ、結果の行（ccsdd-result）を出す
+
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは curl と jq だけ
+# 呼び出し側の job が持つもの: 環境変数 NEW_RELIC_API_KEY（User キー。ssm-parameter-env で SSM Parameter Store から入れる）と NEW_RELIC_ACCOUNT_ID（secret から）
+# 宛先は region で決まる（US: https://api.newrelic.com/graphql、EU: https://api.eu.newrelic.com/graphql）。宛先の URL を入力で変えられる形にしない
+# 問い合わせの本文（アカウント ID を含む）、キー、curl の詳細な出力はログに出さない。エラーのときに出すのは HTTP の状態と、応答の errors[].message（アカウント ID を *** に置き換えたもの）だけ
+inputs:
+  region:
+    description: New Relic のアカウントのリージョン（US か EU）
+    required: true
+  query:
+    description: 計測の NRQL（SINCE と UNTIL を書かない）。結果は 1 行・1 つの数値になる形（集計の関数を 1 つ。FACET と TIMESERIES を使わない）
+    required: true
+  count-query:
+    description: 件数の NRQL（計測の NRQL と同じ条件の count(*)。SINCE と UNTIL を書かない）
+    required: true
+  condition:
+    description: 合格の条件（<、<=、>、>= と数値。例 <= 1。単位は計測の NRQL の結果と同じ）
+    required: true
+  start-ms:
+    description: k6 の実行の開始の時刻（ミリ秒の Unix 時刻。k6-run の出力 start-ms）
+    required: true
+  end-ms:
+    description: k6 の実行の終了の時刻（ミリ秒の Unix 時刻。k6-run の出力 end-ms）
+    required: true
+  requests:
+    description: k6 がそのシナリオで送った要求の数（k6-run の出力 requests）。件数の NRQL の値がこの数に届くまで待つ
+    required: true
+  resources:
+    description: リソース使用量の NRQL の JSON の配列（[{"name", "query"}]。k6-run の出力 nrql-resources）。同じ時間の範囲で実行し、値を結果の行に入れる（合否に使わない）
+    required: false
+    default: "[]"
+  delay-seconds:
+    description: 最初の問い合わせを、k6 の実行の終了から何秒後にするか
+    required: false
+    default: "180"
+  attempts:
+    description: 件数の NRQL を試す回数の上限
+    required: false
+    default: "10"
+  interval-seconds:
+    description: 件数の NRQL を試す間隔（秒）
+    required: false
+    default: "60"
+
+outputs:
+  result:
+    description: pass、fail、unmeasured（件数が届かないか値が無い）、error（NerdGraph の問い合わせか結果の読み取りに失敗）のどれか
+    value: ${{ steps.nrql.outputs.result }}
+  value:
+    description: 計測の NRQL の値（測れなければ空）
+    value: ${{ steps.nrql.outputs.value }}
+  count:
+    description: 最後に読んだ件数の NRQL の値（読めなければ空）
+    value: ${{ steps.nrql.outputs.count }}
+  result-line:
+    description: 結果の行の JSON（接頭辞 ccsdd-result を除いたもの）
+    value: ${{ steps.nrql.outputs.result-line }}
+
+runs:
+  using: composite
+  steps:
+    - name: NRQL を NerdGraph で実行し、SLI の実測値を合格の条件と比べる
+      id: nrql
+      shell: bash
+      env:
+        REGION: ${{ inputs.region }}
+        QUERY: ${{ inputs.query }}
+        COUNT_QUERY: ${{ inputs.count-query }}
+        CONDITION: ${{ inputs.condition }}
+        START_MS: ${{ inputs.start-ms }}
+        END_MS: ${{ inputs.end-ms }}
+        REQUESTS: ${{ inputs.requests }}
+        RESOURCES: ${{ inputs.resources }}
+        DELAY_SECONDS: ${{ inputs.delay-seconds }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        INTERVAL_SECONDS: ${{ inputs.interval-seconds }}
+        ACTION_DIR: ${{ github.action_path }}
+      run: bash "$ACTION_DIR/nrql.sh" run
+    - name: SLI の実測の結果が合格でなければ失敗にする
+      shell: bash
+      env:
+        RESULT: ${{ steps.nrql.outputs.result }}
+      run: |
+        if [ "$RESULT" != pass ]; then
+          echo "::error::SLI の実測の結果が ${RESULT:-不明}（ログの ccsdd-result の行を見る）"
+          exit 1
+        fi

@@ -18,3 +18,135 @@ jobs:
           persist-credentials: false
       - name: 部品が composite action で、uses が 40 桁のコミット SHA で固定されている
         run: bash scripts/check-actions.sh
+
+  # k6-run の検査のモード: 合格する見本と、決まりと上限に反する見本（ok に case の差分を重ねたもの）を検査する
+  self-test-k6-check:
+    name: self-test-k6-check (${{ matrix.case }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: ok-integration, test: integration, scenario: "", expect: pass }
+          - { case: ok-load, test: load, scenario: TST-3, expect: pass }
+          - { case: ng-remote-import, test: load, scenario: TST-3, expect: import }
+          - { case: ng-local-import, test: integration, scenario: "", expect: import }
+          - { case: ng-handle-summary, test: integration, scenario: "", expect: handleSummary }
+          - { case: ng-iterations, test: integration, scenario: "", expect: iterations }
+          - { case: ng-executor, test: load, scenario: TST-3, expect: executor }
+          - { case: ng-abort, test: load, scenario: TST-3, expect: http_reqs }
+          - { case: ng-count-over, test: load, scenario: TST-3, expect: http_reqs }
+          - { case: ng-vus-over, test: load, scenario: TST-3, expect: maxVUs }
+          - { case: ng-duration-over, test: load, scenario: TST-3, expect: totalDuration }
+          - { case: ng-undecided, test: load, scenario: TST-3, expect: limits }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 見本を組み立てる
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          mkdir -p .selftest
+          cp -R test/k6-run/ok/. .selftest/
+          if [ -d "test/k6-run/cases/$CASE" ]; then
+            cp -R "test/k6-run/cases/$CASE/." .selftest/docs/10-system-test/
+          fi
+      - id: k6
+        continue-on-error: true
+        uses: ./k6-run
+        with:
+          mode: check
+          test: ${{ matrix.test }}
+          scenario: ${{ matrix.scenario }}
+          root: .selftest
+          stage-branch: ""
+      - name: 期待どおりかを確かめる
+        env:
+          CASE: ${{ matrix.case }}
+          EXPECT: ${{ matrix.expect }}
+          OUTCOME: ${{ steps.k6.outcome }}
+          VIOLATIONS: ${{ steps.k6.outputs.violations }}
+          MAX_VUS: ${{ steps.k6.outputs.max-vus }}
+          TOTAL_SECONDS: ${{ steps.k6.outputs.total-seconds }}
+        run: bash test/k6-run/assert-check.sh
+
+  # k6-run の実行のモード: job の中で起動した localhost の HTTP サーバに対して小さく実行し、結果の行を確かめる。外部の宛先に要求を送らない
+  self-test-k6-run:
+    name: self-test-k6-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: localhost の HTTP サーバを起動する（FE と BE の代わり）
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory test/k6-run/site > "$RUNNER_TEMP/http-server.log" 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -sf -o /dev/null http://127.0.0.1:8080/be/health.json; then exit 0; fi
+            sleep 0.5
+          done
+          echo "::error::HTTP サーバが起動しない"
+          exit 1
+      - name: 合格する外部結合試験
+        id: integration
+        uses: ./k6-run
+        with:
+          mode: run
+          test: integration
+          root: test/k6-run/ok
+          stage-branch: ""
+          fe-url: http://127.0.0.1:8080
+          be-url: http://127.0.0.1:8080/be
+      - name: 不合格の見本を組み立てる
+        run: |
+          mkdir -p .selftest
+          cp -R test/k6-run/ok/. .selftest/
+          cp -R test/k6-run/cases/fail-run/. .selftest/docs/10-system-test/
+      - name: 不合格の外部結合試験
+        id: failing
+        continue-on-error: true
+        uses: ./k6-run
+        with:
+          mode: run
+          test: integration
+          root: .selftest
+          stage-branch: ""
+          fe-url: http://127.0.0.1:8080
+          be-url: http://127.0.0.1:8080/be
+      - name: 負荷試験（ref で読むコミットを渡す）
+        id: load
+        uses: ./k6-run
+        with:
+          mode: run
+          test: load
+          scenario: TST-3
+          root: test/k6-run/ok
+          ref: ${{ steps.integration.outputs.ref }}
+          fe-url: http://127.0.0.1:8080
+          be-url: http://127.0.0.1:8080/be
+      - name: 結果の行を確かめる
+        env:
+          INTEGRATION: ${{ steps.integration.outputs.result-line }}
+          FAILING: ${{ steps.failing.outputs.result-line }}
+          FAILING_OUTCOME: ${{ steps.failing.outcome }}
+          LOAD: ${{ steps.load.outputs.result-line }}
+          LOAD_REQUESTS: ${{ steps.load.outputs.requests }}
+          LOAD_START: ${{ steps.load.outputs.start-ms }}
+          LOAD_END: ${{ steps.load.outputs.end-ms }}
+          NRQL_QUERY: ${{ steps.load.outputs.nrql-query }}
+          NRQL_COUNT_QUERY: ${{ steps.load.outputs.nrql-count-query }}
+          NRQL_CONDITION: ${{ steps.load.outputs.nrql-condition }}
+          NRQL_RESOURCES: ${{ steps.load.outputs.nrql-resources }}
+        run: bash test/k6-run/assert-run.sh
+
+  # newrelic-nrql の、応答の JSON から値を取り出して合格の条件と比べる部分を、保存した見本の JSON で確かめる（ネットワークに出ない）
+  self-test-newrelic-nrql:
+    name: self-test-newrelic-nrql
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 値の取り出しと合格の条件の比較
+        run: bash test/newrelic-nrql/assert.sh
