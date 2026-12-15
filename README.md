@@ -35,6 +35,7 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `smoke` | 疎通の確認の表の行ごとの状態コード | `smoke` | F9-8 | infra |
 | `k6-run` | 段階 10 の試験のスクリプトの決まりと負荷の上限（検査のモード）、k6 での試験の実行と結果の行（実行のモード） | `check`、`run` | F9-10 | infra |
 | `newrelic-nrql` | 負荷試験の SLI の実測（NRQL を NerdGraph で実行し、合格の条件と比べる） | `sli` | F9-10 | infra |
+| `trivy-scan` | 段階 11 の脆弱性スキャン（IaC の設定と、稼働中の fe・be の lock ファイルの既知の脆弱性を Trivy で検査し、結果の行を出す） | `security-scan` | F9-11 | infra |
 
 - 部品の名前は、呼び出す job の名前と同じ。job の名前は ruleset の必須のステータスチェックの名前で、部品を使っても変わらない。infra の部品は例外で、呼び出す job の名前は表の列のとおり（core の段階 8 の設計で決めた job の名前）
 - 技術スタックごとの検査（コードの検査、E2E、契約の検証、BE の起動）は、雛形ごとの CI に置き、部品にしない
@@ -85,6 +86,7 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 - 認証情報のある job（`id-token: write`、AWS の認証、secret、environment のどれかを持つ job）で動く部品は、製品のコードとその依存（npm パッケージの install スクリプトを含む）を実行しない。実行するのは、40 桁の SHA で固定した action、Terraform（provider は `.terraform.lock.hcl` の hash で固定）、AWS CLI、curl、jq だけ
 - 製品の fe と be のビルド（`npm ci`、`npm run build`）は `build-node` だけが行い、`build-node` を呼ぶ job は `permissions: contents: read` だけにして、environment、`id-token: write`、AWS の認証、secret を持たせない。配布物は artifact でデプロイの job へ渡す
 - 段階 10 の試験のスクリプト（製品の k6 の JavaScript）は `k6-run` だけが動かす（`k6 inspect` も初期化のコードを実行する）。`k6-run` を呼ぶ job（`check`、`run`）は `build-node` と同じく `permissions: contents: read` だけにする。`newrelic-nrql` は curl と jq だけを使い、製品のスクリプトを動かさない
+- 段階 11 の脆弱性スキャンの Trivy は `trivy-scan` だけが動かす。`trivy-scan` を呼ぶ job（`security-scan`）も `permissions: contents: read` だけにし、認証情報のある job で呼ばない。Trivy は外部の第三者のバイナリで、実行のたびに脆弱性の DB と検査の規則の束を取得するため（2026-03 の供給網の事故では、Trivy の action が runner の認証情報を盗んだ。「段階 11 の脆弱性スキャンの部品」）
 - 理由: `id-token: write` の job では、run の step から OIDC のトークンを取り直してロールを引き受けられるため、環境変数を消すだけでは依存のスクリプトから認証情報を守れない
 - `terraform-plan` は PR のブランチの Terraform のコードを plan 用のロールで動かす。呼び出し側の `if` で、同じリポジトリのブランチからの PR に限る
 
@@ -106,9 +108,10 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 | `smoke` | `root`、`environment`（必須）、`state-bucket`（必須）、`table`（`docs/08-infra/environments.md`）、`stage-branch`（`stage-8`）、`attempts`（`10`）、`interval-seconds`（`15`）、`terraform-version` | `result` | `contents: read`、`id-token: write` | plan 用のロール |
 | `k6-run` | `mode`（必須。`check` か `run`）、`test`（必須。`integration` か `load`）、`scenario`（空。`load` の `TST` の ID）、`root`、`directory`（`docs/10-system-test`）、`stage-branch`（`stage-10`）、`ref`（空）、`fe-url`・`be-url`（空。`run` では必須）、`run-id`（`<run_id>-<run_attempt>`）、`fe-input-id`（`6-4`）、`be-input-id`（`4-5`）、`k6-version`（`2.4.0`）、`k6-sha256`（その版の値） | `ref`、`violations`、`max-vus`、`total-seconds`、`scenarios`、`nrql-query`、`nrql-count-query`、`nrql-condition`、`nrql-resources`、`result`、`result-line`、`exit-code`、`start-ms`、`end-ms`、`requests`、`fe-commit`、`be-commit` | `contents: read` だけ | しない（決まり） |
 | `newrelic-nrql` | `region`（必須。`US` か `EU`）、`query`・`count-query`・`condition`・`start-ms`・`end-ms`・`requests`（必須）、`resources`（`[]`）、`delay-seconds`（`180`）、`attempts`（`10`）、`interval-seconds`（`60`） | `result`、`value`、`count`、`result-line` | `contents: read`、`id-token: write` | plan 用のロール（`ssm-parameter-env` で User キーを読むため） |
+| `trivy-scan` | `root`（`.`）、`inputs-record`（`docs/07-nfr/inputs.md`）、`fe-input-id`（`6-3`）、`be-input-id`（`5-7`）、`lock-file`（`package-lock.json`）、`git-base-url`（`https://github.com`）、`ignore-file`（`.trivyignore.yaml`）、`severity`（`HIGH,CRITICAL`）、`fail-on-findings`（`auto`）、`include-dev-deps`（`false`）、`trivy-version`（`0.77.0`）、`trivy-sha256`（その版の値） | `result`、`failed`、`total`、`result-line` | `contents: read` だけ | しない（決まり） |
 
 - 環境は `envs/<環境>/` のうち `*.tf` を持つディレクトリ。環境が無ければ、`terraform-check` と `terraform-plan` は検査せずに合格する（雛形の状態）
-- `terraform-check` は、`modules/<モジュール>/` と `observability/<モジュール>/`（監視の SaaS のリソース。core の段階 9 の設計）を、整形の検査と、モジュールごとの tflint（同じ形）にかける。`observability/` が無ければ `modules/` だけを検査する
+- `terraform-check` は、`modules/<モジュール>/` と `observability/<モジュール>/`（監視の SaaS のリソース。core の段階 9 の設計）と `controls/<モジュール>/`（段階 11 の対策と予算アラートのリソース。core の段階 11 の設計）を、整形の検査と、モジュールごとの tflint（同じ形）にかける。`observability/` と `controls/` は、無ければ検査しない
 - `ssm-parameter-env` は、AWS の認証の step の後に置き、SecureString（種類が違えばエラー）を `--with-decryption` で読み、値を `::add-mask::` で伏せてから `GITHUB_ENV` に `<env-name>=<値>` を書く。後の step（Terraform を動かす部品を含む）がその環境変数を読む。値は 1 行に限り（複数行と空はエラー）、ログに出さない。読めないときは、AWS CLI のエラー出力（ロールの ARN とアカウント ID を含む）を出さず、エラーのコードから名前の問題か権限の問題かを示す。ロールに要る権限は、パラメータの `ssm:GetParameter`（鍵が AWS 管理の鍵でなければ `kms:Decrypt` も）
 - `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
 - `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレスだけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
@@ -299,6 +302,117 @@ jobs:
 - NerdGraph の `results` の形: `count(*)` が `[{"count": <数>}]` になることは公式ドキュメント（[NerdGraph NRQL tutorial](https://docs.newrelic.com/docs/apis/nerdgraph/examples/nerdgraph-nrql-tutorial/)）の例で確かめた。GraphQL の変数の型 `Nrql!` は公式ドキュメントに例が無く、New Relic のリポジトリ（`newrelic/logging-integrations-test-lib` の `src/nrdb.js`）の使い方で確かめた
 - 未確認: `percentile` などほかの関数の `results` の形（自己試験の見本は想定の形）と、New Relic の実際の応答。自己試験は保存した見本だけを使い、New Relic には要求を送っていない。形が違えば、`sli` の job が `error`（結果が 1 つの数値でない）で止まる
 
+### 段階 11 の脆弱性スキャンの部品
+
+`trivy-scan` の取り決め（検査の対象、失敗のモード、除外、結果の行）と、template-infra の `ci.yml` の job `security-scan` からの呼び方を示す。設計は core の段階 11 の決定（`docs/explanation/decisions-local.md` の L358、L370）にある。
+
+#### `trivy-scan` の検査の対象
+
+| 対象 | 読むもの | 無いとき |
+|---|---|---|
+| `iac` | `envs/`、`modules/`、`observability/`、`controls/` のうち `*.tf` を持つもの（設定の検査。Trivy の `--scanners misconfig --misconfig-scanners terraform`） | 検査しない（`skipped` に出す） |
+| `fe`、`be` | 入力記録 `inputs-record` の「固定する参照先」の表の `fe-input-id`・`be-input-id` の行のリポジトリとコミットの `lock-file`（既知の脆弱性の検査。`--scanners vuln`） | 入力記録が無ければ検査しない（`skipped` に出す。雛形そのもの） |
+
+- 4 つのディレクトリを作業用のディレクトリに相対の位置を保って写し、`trivy fs` を 1 回だけ動かす。`envs/<環境>/` から `../../modules/<モジュール>` などで呼ぶローカルのモジュールは、呼び出し側の値で評価される（「実装で確かめたこと」）。結果の `location` と除外の `paths` は、リポジトリのルートからのパス（例 `modules/network/main.tf`）
+- 入力記録の表は `k6-run` と同じ読み方（見出しの番号の接頭辞を無視し、列の名前で読み、セル全体がインラインコードなら中身を読む）。行は、列「入力」が `<ID> ` で始まる最初の行。`be-input-id` の既定 `5-7` は、`build-node` が be をビルドする行と同じ（7-2 の決まりで 5-1 と同じコミット）
+- fe と be は、`<git-base-url>/<リポジトリ>.git` から固定先のコミットだけを `git fetch --depth=1` で取り出し、`lock-file` だけを読む。git の設定を読まず（`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、`credential.helper` を空）、認証情報を使わない。依存を入れない。公開のリポジトリでなければ取り出せずに失敗する
+- 入力記録はあるが行が読めない、取り出せない、`lock-file` が無いときは、失敗のモードによらず step を失敗にする（設定の誤りのため）
+- Trivy は、`GITHUB_TOKEN` などの環境変数を渡さず（`env -i`）、`--skip-version-check --disable-telemetry` で動かす。脆弱性の DB と検査の規則の束は `$RUNNER_TEMP/trivy-scan-cache` に置き、同じ job の 2 回目からは取得し直さない。取得の失敗（レート制限など）に備えて、Trivy を 3 回まで試す
+- 部品が使う runner のコマンドは、Trivy のほかに curl、git、jq、yq（mikefarah/yq。除外のファイルを JSON にして読むため。ubuntu-latest にあることを自己試験で確かめた）
+
+#### 失敗のモード
+
+| `fail-on-findings` | 失敗にするとき | 結果の行の `enforceBy` |
+|---|---|---|
+| `auto`（既定） | `root` に `gates/gate-11.md` があり、問題があるとき | あれば `gate-11`、無ければ `null` |
+| `true` | 問題があるとき | `input` |
+| `false` | 失敗にしない | `input` |
+
+- 問題: 除外に無い指摘、期限切れの除外、形の違う除外のどれか
+- 失敗にしないときも、指摘は結果の行と警告（`::warning::`）と Summary に出る。失敗にするのは部品の最後の step で、出力（`result-line` など）は残る
+
+#### 除外（`.trivyignore.yaml`）の形
+
+```yaml
+misconfigurations:
+  - id: AWS-0107
+    statement: THR-3 受容（判断と決めた人）
+    expired_at: 2027-06-30
+vulnerabilities:
+  - id: CVE-2021-23337
+    statement: THR-5 見送り（判断と決めた人）
+    expired_at: 2027-06-30
+```
+
+- Trivy の `.trivyignore.yaml` の形（[Filtering](https://trivy.dev/latest/docs/configuration/filtering/)。実験的な機能）のうち、`misconfigurations` と `vulnerabilities` だけを使う。部品が確かめるのは、`id` があること、`statement` が `THR-<n>` で始まること、`expired_at` が `yyyy-mm-dd` であること（Trivy の例のとおり引用符なしで書く。引用符付きの日付を Trivy が読むかは未確認）。ほかの種類（`secrets` など）は形の違う除外とする
+- `paths`（リポジトリのルートからのパス。lock ファイルは `fe/package-lock.json`・`be/package-lock.json`）と `purls` も Trivy の決まりどおりに使える
+- 期限切れ: `expired_at` が今日（UTC）以前。Trivy はその日の 0 時（UTC）を過ぎた除外を使わないため、指摘が戻り、加えて部品が `expiredIgnores` に出す。指摘が無くなっていても、期限切れの除外があれば失敗のモードで失敗する（見直しを促すため）
+
+#### `trivy-scan` の結果の行
+
+部品は、ログに接頭辞 `ccsdd-result ` の 1 行の JSON を出し、同じ JSON を出力 `result-line` に入れる。
+
+```text
+ccsdd-result {"part":"trivy-scan","result":"fail","failed":true,"enforce":true,"enforceBy":"gate-11","trivyVersion":"0.77.0","severity":["HIGH","CRITICAL"],"includeDevDeps":false,"total":2,"ignored":1,"expiredIgnores":[{"id":"CVE-2021-44906","statement":"THR-4 受容（決めた人）","expiredAt":"2026-12-01"}],"invalidIgnores":[],"targets":[{"target":"iac","dirs":["envs","modules","controls"],"findings":[{"id":"AWS-0107","severity":"HIGH","location":"modules/network/main.tf:17","title":"<Trivy の題>"}]},{"target":"fe","input":"6-3","repository":"<owner>/<fe>","commit":"<40 桁>","findings":[]},{"target":"be","input":"5-7","repository":"<owner>/<be>","commit":"<40 桁>","findings":[{"id":"CVE-2021-44906","severity":"CRITICAL","location":"minimist@1.2.5","title":"<Trivy の題>","fixed":"1.2.6, 0.2.4"}]}],"skipped":[]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `result` | `pass`（問題なし）、`findings`（問題があるが失敗にしない）、`fail`（問題があり失敗にした） |
+| `failed` | 失敗にしたか |
+| `enforce`、`enforceBy` | 失敗のモード（「失敗のモード」の表） |
+| `severity`、`includeDevDeps` | 指摘にした重大度、開発の依存を含めたか |
+| `total` | 除外に無い指摘の数（`targets[].findings` の数の和） |
+| `ignored` | 除外で消えた指摘の数（Trivy の `--show-suppressed` の `ExperimentalModifiedFindings` のうち `Status` が `ignored` のもの） |
+| `expiredIgnores` | 期限切れの除外（`id`、`statement`、`expiredAt`） |
+| `invalidIgnores` | 形の違う除外（`id`、`reason`） |
+| `targets` | 対象ごとの指摘。`iac` は `dirs`、`fe`・`be` は `input`・`repository`・`commit` を持つ |
+| `targets[].findings[]` | `id`（Trivy の ID。設定は `AWS-<番号>` の形、脆弱性は `CVE-…` か `GHSA-…`）、`severity`、`location`（設定はファイルと行、脆弱性は `<パッケージ>@<版>`）、`title`、`fixed`（脆弱性だけ。直った版で、Trivy の `FixedVersion` のまま（複数はカンマ区切り）。無ければ `null`） |
+| `skipped` | 検査しなかった対象と理由（`target` は `iac` か `lock`） |
+
+- core の 11-1 の skill は、この行を `gh run view <番号> --log --job <job の ID>` で読む
+
+#### ci.yml からの呼び方
+
+```yaml
+jobs:
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@<40 桁> # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: k3-ccsdd-ecosystem/actions/trivy-scan@<40 桁>
+```
+
+- job は environment、`id-token: write`、AWS の認証、secret を持たない（「認証情報と第三者のコード」）。部品は `github.token` も使わない
+- checkout は浅くてよい（既定の `fetch-depth: 1`）。部品は作業ツリーの `gates/gate-11.md`、`.trivyignore.yaml`、入力記録、IaC を読み、fe と be は自分で取り出す
+- ruleset の必須のステータスチェックにすると、判定の後の main で除外に無い指摘が出たときにマージが止まる（core の L370）
+
+#### Trivy の版と確かめ方
+
+- 版は `0.77.0`（2026-12-01 公開。2026-12-15 の最新のリリース）。GitHub のリリースが immutable（API の `immutable: true`）で、リリースの後に差し替えられない。2026-03 の供給網の事故（[GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)）で悪意のあるものが公開されたのは v0.69.4（GitHub のリリースなど）と v0.69.5・v0.69.6（Docker Hub のイメージだけ）。勧告は v0.69.3 以前を安全とし、immutable なリリースを 2026-03-03 から使っている。v0.70.0 以降は事故の後のリリースで、すべて immutable。最新を選ぶのは、脆弱性の DB と検査の規則の束の形（`trivy-db:2`、`trivy-checks:2`）が新しい版に合わせて更新されるため
+- 部品は 0.69.4〜0.69.6 を `trivy-version` に渡されると拒む
+- `trivy-sha256` の既定は、リリースの `trivy_0.77.0_checksums.txt` の `trivy_0.77.0_Linux-64bit.tar.gz` の値で、GitHub のリリースの asset の digest（`sha256:c9504e6f…`）とも一致することを確かめた
+- cosign と sigstore の束での確かめは部品に入れない。理由: (1) 版と SHA-256 を部品の既定で固定するため、実行のたびの署名の確かめは、固定した値の確かめに何も足さない（タグの書き換えとリリースの差し替えは SHA-256 の不一致で止まる）。(2) 部品で確かめるには cosign のバイナリの取得（それ自体を SHA-256 で固定する）と、sigstore の信頼の根（TUF）の取得が要り、外部への要求と固定する版が増える。署名の確かめは、版を上げるときに人が行うのが効く（「4. 版の上げ方」）。0.77.0 の署名は確かめていない（未確認）
+
+#### 実装で確かめたこと（Trivy 0.77.0）
+
+根拠は、特に書かなければ自己試験（`self-test-trivy-scan`）のログと結果の行。
+
+- ローカルのモジュール: `terraform init` なしで、`envs/<環境>/` から呼ぶローカルのモジュールを、呼び出し側が渡す値で評価する。見本では、既定値の無い変数 `ingress_cidrs` を `envs/dev` から `["0.0.0.0/0"]` で渡した `modules/network` の規則が `AWS-0107` になり、`location` はモジュールのファイルと行（`modules/network/main.tf:17`）。`envs/` から呼ばれるモジュールは単独のルートとしては検査しない（ログの `Scanning root module file_path="envs/dev"`）。リモートのモジュール（registry や git）の扱いは未確認
+- lock ファイル: `node_modules` なしで `package-lock.json`（lockfileVersion 3）だけを検査できる（ログに出る `Run "npm install" to collect the license information` はライセンスの情報についてで、脆弱性の検出は行われる）。開発の依存（`"dev": true`）は既定で含まない（ログの `Suppressing dependencies for development and testing`。見本の fe の開発の依存 `minimist@1.2.5` の CVE-2021-44906 は、`include-dev-deps: true` のときだけ出る）
+- 脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db:2` から認証なしで取得した（ログ）。取得先の既定は `mirror.gcr.io/aquasec/trivy-db:2`、だめなら `ghcr.io/aquasecurity/trivy-db:2`（`--db-repository` の既定。0.77.0 の CLI の参照）。検査の規則の束も認証なしで取得した（ログの `Downloading the checks bundle`）。取得先はログに出ず、既定は `mirror.gcr.io/aquasec/trivy-checks:2`（`--checks-bundle-repository` の既定）。同じ job の 2 回目からは、キャッシュの DB と束を使う（ログの `Using existing checks from cache`）
+- レート制限: 自己試験では取得は 1 回で成功し、部品の 3 回までの試し直しは動かなかった。GitHub-hosted runner でレート制限に当たるかは未確認。部品は試し直しで備え、DB は既定で 2 つの取得先を持つ
+- 除外: `--ignorefile` の `.trivyignore.yaml` は、設定の検査（`misconfigurations` の `AWS-0095`、`AWS-0107`）と脆弱性の検査（`vulnerabilities` の CVE）の両方に効く。除外で消えた指摘は、`--show-suppressed` で Result ごとの `ExperimentalModifiedFindings`（`Type`、`Status: "ignored"`、`Statement`、`Source`（除外のファイルの絶対パス）、`Finding`）に出る（設定の検査の分も出る）
+- 期限切れ: `expired_at` を過ぎた指摘は除外に使われず、指摘が戻る（見本の CVE-2021-44906。`ignored` が 1 減る）。Trivy 自身は期限切れを失敗にしないため、部品が `.trivyignore.yaml` を読んで `expiredIgnores` に出し、失敗のモードで失敗にする
+- JSON の出力の形: `{SchemaVersion: 2, ArtifactType: "filesystem", Results: [...]}`。Result は `Target`（作業用のディレクトリからのパス。lock は `fe/package-lock.json`、設定は指摘のあるファイルか、指摘の無いルートのモジュールのディレクトリ `envs/dev`）、`Class`（`config` か `lang-pkgs`）、`Type`（`terraform` か `npm`）と、`Misconfigurations`、`Vulnerabilities`、`MisconfSummary`、`Packages`、`ExperimentalModifiedFindings`。設定の指摘は `ID`（`AWS-0107` の形。`AVD-` の接頭辞も `AVDID` も無い）、`Title`、`Severity`、`Status`、`CauseMetadata`（`StartLine` など）ほか。脆弱性の指摘は `VulnerabilityID`、`PkgName`、`InstalledVersion`、`FixedVersion`、`Severity`、`Title` ほか
+- 検査の規則の中身: 0.77.0 の `AWS-0107` は SSH と RDP の 0.0.0.0/0 からの受け付けだけを指摘し（題 `Security groups should not allow unrestricted ingress to SSH or RDP from any IP address.`、重大度 HIGH）、443 番の 0.0.0.0/0 は指摘しない（自己試験の最初の実行で、443 番の見本に指摘が出なかった）。脅威モデリング（11-1）は、Trivy の指摘が無いことを、公開の入口が安全なことの根拠にしない
+- lock ファイルの見本の lodash 4.17.20 には、CVE-2021-23337 に加えて CVE-2026-4800（HIGH）が出る。DB の更新で指摘は増えうるため、自己試験の除外の見本は、そのとき出る ID をすべて書く（DB の更新で自己試験が失敗したら、ログの ID を見本の除外に足す）
+
 ## 4. 版の上げ方
 
 1. このリポジトリでブランチを切って部品を直し、PR を作る。CI（`check-actions`）の合格を確かめてマージする
@@ -309,6 +423,11 @@ jobs:
 - 部品が新しい gate-checker か配布スクリプトの動き（オプションなど）を使うときは、先に core を変えて雛形へ配ってから、2 を行う
 - 外部の action は、タグを `gh api repos/<owner>/<repo>/git/ref/tags/<タグ>` で 40 桁の SHA に引いて固定し、タグを行末のコメントに書く。このリポジトリに外部の action の版を自動で更新する仕組みは無い
 - `k6-run` の k6 の版を上げるときは、`k6-version` と `k6-sha256` の既定を一緒に変える。`k6-sha256` は、リリースの `k6-v<版>-checksums.txt` で `k6-v<版>-linux-amd64.tar.gz` を確かめてから、その中の `k6` の SHA-256 を取る。自己試験（6）の合格を確かめる
+- `trivy-scan` の Trivy の版を上げるときは、`trivy-version` と `trivy-sha256` の既定と、自己試験の判定（`test/trivy-scan/assert.sh` の版）を一緒に変える
+  1. Trivy の [Security Advisories](https://github.com/aquasecurity/trivy/security/advisories) とリリースの一覧を読み、事故の影響を受けた版でなく、リリースが immutable（`gh api repos/aquasecurity/trivy/releases/tags/v<版> --jq .immutable` が `true`）の版を選ぶ
+  2. `trivy-sha256` は、リリースの `trivy_<版>_checksums.txt` の `trivy_<版>_Linux-64bit.tar.gz` の値。`gh api repos/aquasecurity/trivy/releases/tags/v<版> --jq '.assets[] | select(.name == "trivy_<版>_Linux-64bit.tar.gz") | .digest'` とも一致することを確かめる
+  3. cosign が手元にあれば、`trivy_<版>_Linux-64bit.tar.gz.sigstore.json` で署名を確かめる（勧告の「How to Verify」の `cosign verify-blob --certificate-identity-regexp 'https://github\.com/aquasecurity/' --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' --bundle …`）
+  4. 自己試験（6）の合格を確かめる。新しい版で JSON の形や ID の形が変わると、自己試験が失敗する
 
 ## 5. 未実装の部品
 
@@ -318,7 +437,7 @@ jobs:
 |---|---|---|
 | CI 上の AI レビュー | PR の成果物とコードを CI の中で AI がレビューする（F3-3） | レビューは製品リポジトリの Claude Code の subagent が行う |
 | 更新 bot | skills-vendored の上流の skill の更新を見つけて PR にする | 人が skills-vendored で更新を確かめる（F5-5） |
-| 依存監査 | 依存ライブラリの既知の脆弱性を検査する | 部品は無い |
+| 依存監査 | 依存ライブラリの既知の脆弱性を、fe・be の開発中に検査する | 稼働中の版（infra の入力記録の固定先）の fe・be の lock ファイルだけを、infra の `security-scan` の job で `trivy-scan` が検査する（段階 11）。fe・be の雛形の CI には足さない（雛形の依存の新しい指摘が全製品の PR を止め、製品では直せないため。core の L358） |
 
 ## 6. このリポジトリの CI
 
@@ -331,13 +450,14 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 | 部品のファイル | 部品が `"$ACTION_DIR/<ファイル>"` で呼ぶファイルが無い。シェルのスクリプトが `bash -n` を通らない。jq のモジュールが読み込めない |
 
 - 部品の動きは、原則として部品の版を上げる雛形の PR（4 の 2）で、雛形の CI が新しい部品で検査を実行して確かめる
-- `k6-run` と `newrelic-nrql` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない
+- `k6-run`、`newrelic-nrql`、`trivy-scan` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない。例外は `trivy-scan` の、Trivy のバイナリ（GitHub のリリース）と、脆弱性の DB と検査の規則の束（OCI のレジストリ）の取得だけ
 
 | job | 確かめること |
 |---|---|
 | `self-test-k6-check (<見本>)` | `k6-run` の検査のモードが、合格する見本を通し、決まりと上限に反する見本を期待するコードで止める |
 | `self-test-k6-run` | `k6-run` の実行のモードを、job の中で起動した localhost の HTTP サーバに対して動かし、結果の行を読む |
 | `self-test-newrelic-nrql` | `newrelic-nrql` の、応答の JSON からの値の取り出しと合格の条件の比較 |
+| `self-test-trivy-scan` | `trivy-scan` の、指摘の出る見本・出ない見本・除外で消える見本・期限の切れた除外・形の違う除外・`gates/gate-11.md` の有無と `fail-on-findings` での失敗の切り替え・開発の依存・入力記録の無い見本。fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（`git-base-url: file://…`） |
 
 - 自己試験の job は ruleset の必須のステータスチェックに入れていない（7）。必須にするときは `main.json` を直して適用し直す
 
@@ -364,3 +484,4 @@ gh api -X PATCH repos/k3-ccsdd-ecosystem/actions -f 'security_and_analysis[secre
 MIT（[LICENSE](./LICENSE)）。core と雛形と同じ。
 
 - `k6-run` が使う k6 は AGPL-3.0（[grafana/k6](https://github.com/grafana/k6)）。このリポジトリは k6 を同梱も改変もせず、runner が実行のたびに `grafana/setup-k6-action`（Apache-2.0）で GitHub のリリースから取得して使うだけ
+- `trivy-scan` が使う Trivy は Apache-2.0（[aquasecurity/trivy](https://github.com/aquasecurity/trivy)）。このリポジトリは Trivy を同梱も改変もせず、runner が実行のたびに GitHub のリリースから取得して使うだけ

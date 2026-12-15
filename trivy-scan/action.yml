@@ -1,0 +1,122 @@
+name: trivy-scan
+description: 段階 11 の脆弱性スキャン。Trivy で IaC の設定と、入力記録の fe と be の固定先の lock ファイルの既知の脆弱性を検査し、結果の行（ccsdd-result）を出す。判定記録 gates/gate-11.md が木にあれば（または fail-on-findings で）、除外に無い指摘で失敗にする。認証情報を持たない job で動かす
+
+# 決まり: 呼び出し側の job は permissions を contents: read だけにし、environment、id-token: write、AWS の認証、secret を持たせない
+# （actions の README の「認証情報と第三者のコード」）。fe と be は公開のリポジトリを認証情報なしで取り出し、依存を入れず lock ファイルだけを読む
+# 呼び出し側の job が持つもの: 製品の infra リポジトリの checkout（persist-credentials: false）。浅い checkout でよい
+# Trivy は aquasecurity/trivy-action と aquasecurity/setup-trivy を使わず、GitHub のリリースの tar.gz を取得し、SHA-256 を trivy-sha256 と比べてから使う。
+# 2026-03 の供給網の事故（GHSA-69fq-xp46-6x23）で悪意のあるものが公開された版（0.69.4〜0.69.6）は拒む
+inputs:
+  root:
+    description: 製品の infra リポジトリの取り出し先（作業ディレクトリからの相対パス）
+    required: false
+    default: .
+  inputs-record:
+    description: 入力記録（root からの相対パス）。「固定する参照先」の表から fe と be のリポジトリとコミットを読む。ファイルが無ければ lock ファイルを検査しない
+    required: false
+    default: docs/07-nfr/inputs.md
+  fe-input-id:
+    description: fe の固定先の行の、入力の小項目 ID
+    required: false
+    default: "6-3"
+  be-input-id:
+    description: be の固定先の行の、入力の小項目 ID（build-node が be をビルドする行と同じ）
+    required: false
+    default: "5-7"
+  lock-file:
+    description: fe と be のリポジトリの、検査する lock ファイル（リポジトリのルートからの相対パス）
+    required: false
+    default: package-lock.json
+  git-base-url:
+    description: fe と be のリポジトリを取り出す先の基底の URL（<git-base-url>/<owner>/<repo>.git。末尾の / を付けない）。自己試験はローカルの file:/// を渡す
+    required: false
+    default: https://github.com
+  ignore-file:
+    description: 除外のファイル（root からの相対パス）。あれば Trivy に --ignorefile で渡す
+    required: false
+    default: .trivyignore.yaml
+  severity:
+    description: 指摘にする重大度（カンマ区切り。UNKNOWN、LOW、MEDIUM、HIGH、CRITICAL）
+    required: false
+    default: HIGH,CRITICAL
+  fail-on-findings:
+    description: auto（root に gates/gate-11.md があれば失敗にする）、true（常に失敗にする）、false（常に結果を出すだけ）。失敗にするのは、除外に無い指摘、期限切れの除外、形の違う除外があるとき
+    required: false
+    default: auto
+  include-dev-deps:
+    description: true なら lock ファイルの開発の依存（devDependencies）も検査する（Trivy の --include-dev-deps）
+    required: false
+    default: "false"
+  trivy-version:
+    description: 使う Trivy の版（v を付けない）。変えるときは trivy-sha256 も変える
+    required: false
+    default: "0.77.0"
+  trivy-sha256:
+    description: trivy-version のリリースの trivy_<版>_Linux-64bit.tar.gz の SHA-256（リリースの trivy_<版>_checksums.txt の値）
+    required: false
+    default: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+
+outputs:
+  result:
+    description: pass（指摘なし）、findings（指摘があるが失敗にしない）、fail（指摘があり失敗にした）のどれか
+    value: ${{ steps.scan.outputs.result }}
+  failed:
+    description: 失敗にしたか（true か false）
+    value: ${{ steps.scan.outputs.failed }}
+  total:
+    description: 除外に無い指摘の数
+    value: ${{ steps.scan.outputs.total }}
+  result-line:
+    description: 結果の行の JSON（接頭辞 ccsdd-result を除いたもの）
+    value: ${{ steps.scan.outputs.result-line }}
+
+runs:
+  using: composite
+  steps:
+    - name: 入力を確かめ、Trivy のバイナリを取得して SHA-256 を確かめる
+      id: setup
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        ROOT: ${{ inputs.root }}
+        INPUTS_RECORD: ${{ inputs.inputs-record }}
+        FE_INPUT_ID: ${{ inputs.fe-input-id }}
+        BE_INPUT_ID: ${{ inputs.be-input-id }}
+        LOCK_FILE: ${{ inputs.lock-file }}
+        GIT_BASE_URL: ${{ inputs.git-base-url }}
+        IGNORE_FILE: ${{ inputs.ignore-file }}
+        SEVERITY: ${{ inputs.severity }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        INCLUDE_DEV_DEPS: ${{ inputs.include-dev-deps }}
+        TRIVY_VERSION_IN: ${{ inputs.trivy-version }}
+        TRIVY_SHA256: ${{ inputs.trivy-sha256 }}
+      run: bash "$ACTION_DIR/trivy-scan.sh" setup
+    - name: IaC と lock ファイルを検査し、結果の行を出す
+      id: scan
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        ROOT: ${{ inputs.root }}
+        INPUTS_RECORD: ${{ inputs.inputs-record }}
+        FE_INPUT_ID: ${{ inputs.fe-input-id }}
+        BE_INPUT_ID: ${{ inputs.be-input-id }}
+        LOCK_FILE: ${{ inputs.lock-file }}
+        GIT_BASE_URL: ${{ inputs.git-base-url }}
+        IGNORE_FILE: ${{ inputs.ignore-file }}
+        SEVERITY: ${{ inputs.severity }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        INCLUDE_DEV_DEPS: ${{ inputs.include-dev-deps }}
+        TRIVY_VERSION_IN: ${{ inputs.trivy-version }}
+        WORK: ${{ steps.setup.outputs.work }}
+        TRIVY_BIN: ${{ steps.setup.outputs.bin }}
+      run: bash "$ACTION_DIR/trivy-scan.sh" scan
+    - name: 失敗のモードで指摘があれば失敗にする
+      shell: bash
+      env:
+        FAILED: ${{ steps.scan.outputs.failed }}
+        TOTAL: ${{ steps.scan.outputs.total }}
+      run: |
+        if [ "$FAILED" = true ]; then
+          echo "::error::除外（.trivyignore.yaml）に無い指摘が ${TOTAL} 件、または期限切れか形の違う除外がある（ログの ccsdd-result の行と警告を見る）"
+          exit 1
+        fi
