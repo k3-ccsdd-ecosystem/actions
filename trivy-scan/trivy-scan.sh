@@ -210,7 +210,10 @@ cmd_scan() {
       if [ "$attempt" -lt 3 ]; then sleep $((attempt * 20)); fi
     done
     [ "$ok" = true ] || die "Trivy の検査が 3 回とも失敗した（上のログを見る）"
-    echo "Trivy の JSON の形: $(jq -c '{SchemaVersion, ArtifactType, Results: [(.Results // [])[] | {Target, Class, Type, keys: keys}]}' "$report")"
+    echo "Trivy の JSON の形: $(jq -c '{SchemaVersion, ArtifactType, Results: [(.Results // [])[] | {Target, Class, Type, keys: keys}],
+      misconfiguration: ([(.Results // [])[] | (.Misconfigurations // [])[] | keys] | first),
+      vulnerability: ([(.Results // [])[] | (.Vulnerabilities // [])[] | keys] | first),
+      suppressed: ([(.Results // [])[] | (.ExperimentalModifiedFindings // [])[] | del(.Finding) + {findingKeys: (.Finding | keys? // null)}] | first)}' "$report")"
   fi
 
   local groups skipped line

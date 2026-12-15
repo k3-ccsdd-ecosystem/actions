@@ -13,3 +13,6 @@ vulnerabilities:
   - id: CVE-2021-44906
     statement: THR-4 受容（自己試験の見本）
     expired_at: 2099-12-31
+  - id: CVE-2026-4800
+    statement: THR-5 受容（自己試験の見本）
+    expired_at: 2099-12-31
