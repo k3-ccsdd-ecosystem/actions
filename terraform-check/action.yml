@@ -4,7 +4,7 @@ description: infra の IaC を認証情報なしで静的に検査する（terra
 # 決まり: 認証情報を持たない job で動かす。製品のリポジトリの Terraform のコードを、AWS の認証なしで init（-backend=false）・validate・tflint にかける
 # 呼び出し側の job が持つもの: job の名前 iac-check（必須のステータスチェックの名前）、トリガー、permissions（contents: read）、
 # 製品のリポジトリの checkout（persist-credentials: false）。AWS の認証は要らない
-# 環境: <root>/envs/<環境>/ のうち *.tf を持つディレクトリ。モジュール: <root>/modules/<モジュール>/
+# 環境: <root>/envs/<環境>/ のうち *.tf を持つディレクトリ。モジュール: <root>/modules/<モジュール>/ と <root>/observability/<モジュール>/（監視の SaaS のリソース。無ければ検査しない）
 inputs:
   root:
     description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
@@ -86,6 +86,7 @@ runs:
         }
         dirs=(envs)
         [ -d modules ] && dirs+=(modules)
+        [ -d observability ] && dirs+=(observability)
         if ! terraform fmt -check -recursive -diff "${dirs[@]}"; then
           fail "${dirs[0]}" "terraform fmt -check が不合格。terraform fmt -recursive で整形する"
         fi
@@ -114,7 +115,7 @@ runs:
           echo "::endgroup::"
         done
 
-        for d in modules/*/; do
+        for d in modules/*/ observability/*/; do
           [ -d "$d" ] || continue
           compgen -G "${d}*.tf" > /dev/null || continue
           echo "::group::${d%/}"

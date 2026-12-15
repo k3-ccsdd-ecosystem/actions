@@ -1,0 +1,105 @@
+name: ssm-parameter-env
+description: SSM Parameter Store の SecureString を復号して読み、値を伏せて（::add-mask::）から、後の step の環境変数（GITHUB_ENV）に入れる。値はログに出さない。1 行の値だけを扱う
+
+# 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは AWS CLI と jq だけ
+# 呼び出し側の job が持つもの: permissions（contents: read、id-token: write）、AWS の認証（aws-actions/configure-aws-credentials でロールを引き受ける）。この部品は認証をしない
+# ロールに要る権限: パラメータの ssm:GetParameter。鍵が AWS 管理の鍵（alias/aws/ssm）でなければ、その鍵の kms:Decrypt も要る
+# 値は標準出力・エラー出力に出さず、xtrace（set -x）も切る。読めないときは AWS CLI のエラー出力を出さず（ロールの ARN とアカウント ID を含むため）、エラーのコードと原因の見当だけを出す
+inputs:
+  parameter-name:
+    description: パラメータの名前（例 /newrelic/user-api-key）。種類（Type）が SecureString のものだけを読む
+    required: true
+  env-name:
+    description: 値を入れる環境変数の名前（例 NEW_RELIC_API_KEY）。英字か _ で始まり、英数字と _ だけ。GITHUB_ と RUNNER_ で始まる名前は使えない
+    required: true
+  region:
+    description: パラメータのあるリージョン（例 ap-northeast-1）。空なら、呼び出し側の AWS の認証が設定した AWS_REGION（無ければ AWS_DEFAULT_REGION）
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: パラメータを復号して読み、伏せてから環境変数に入れる
+      shell: bash
+      env:
+        PARAMETER_NAME: ${{ inputs.parameter-name }}
+        ENV_NAME: ${{ inputs.env-name }}
+        REGION: ${{ inputs.region }}
+        AWS_PAGER: ""
+      run: |
+        set +x
+        set -euo pipefail
+        if [[ ! "$PARAMETER_NAME" =~ ^[A-Za-z0-9_./-]+$ ]] || [ "${#PARAMETER_NAME}" -gt 2048 ]; then
+          echo "::error::parameter-name の形が違う（空か、英数字・_・.・-・/ 以外を含む）。パラメータの名前を確かめる"
+          exit 1
+        fi
+        if [[ ! "$ENV_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          echo "::error::env-name の形が違う（英字か _ で始まり、英数字と _ だけ）: $ENV_NAME"
+          exit 1
+        fi
+        if [[ "$ENV_NAME" =~ ^(GITHUB_|RUNNER_) ]]; then
+          echo "::error::env-name に GITHUB_ と RUNNER_ で始まる名前は使えない（GitHub が上書きを許さない）: $ENV_NAME"
+          exit 1
+        fi
+        if [ -z "$REGION" ]; then
+          REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+        fi
+        if [[ ! "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]; then
+          echo "::error::リージョンが無いか形が違う（${REGION:-空}）。region を渡すか、AWS の認証の step で aws-region を設定する"
+          exit 1
+        fi
+        if ! command -v aws > /dev/null || ! command -v jq > /dev/null; then
+          echo "::error::AWS CLI か jq が無い。ubuntu-latest の runner で呼ぶ"
+          exit 1
+        fi
+
+        err="$(mktemp -p "${RUNNER_TEMP:-/tmp}")"
+        if ! json="$(aws ssm get-parameter --name "$PARAMETER_NAME" --with-decryption --region "$REGION" --output json 2> "$err")"; then
+          # エラー出力はロールの ARN とアカウント ID を含むため出さず、エラーのコードだけを読む
+          code="$(grep -oE 'An error occurred \([A-Za-z]+\)' "$err" | head -n 1 | sed -E 's/.*\(([A-Za-z]+)\)/\1/' || true)"
+          nocred=false
+          grep -qiE 'Unable to locate credentials|NoCredentials' "$err" && nocred=true
+          rm -f "$err"
+          case "$code" in
+            ParameterNotFound)
+              echo "::error::パラメータ $PARAMETER_NAME がリージョン $REGION に無い（名前の問題）。名前とリージョンを確かめる" ;;
+            ValidationException)
+              echo "::error::パラメータの名前 $PARAMETER_NAME が SSM に受け付けられない（名前の問題）。名前を確かめる" ;;
+            AccessDenied*)
+              echo "::error::パラメータ $PARAMETER_NAME を読む権限が無い（権限の問題）。引き受けたロールに、このパラメータの ssm:GetParameter（鍵が AWS 管理の鍵でなければ kms:Decrypt も）があるかを確かめる" ;;
+            "")
+              if $nocred; then
+                echo "::error::AWS の認証情報が無い（権限の問題）。OIDC でロールを引き受けた後の step で呼ぶ"
+              else
+                echo "::error::パラメータ $PARAMETER_NAME を読めなかった（AWS CLI のエラー。内容はアカウント ID を含むため出さない）。認証、権限、名前、リージョンを確かめる"
+              fi ;;
+            *)
+              echo "::error::パラメータ $PARAMETER_NAME を読めなかった（エラーのコード $code）。認証、権限、名前、リージョンを確かめる" ;;
+          esac
+          exit 1
+        fi
+        rm -f "$err"
+
+        type="$(printf '%s' "$json" | jq -r '.Parameter.Type // ""')"
+        if [ "$type" != "SecureString" ]; then
+          echo "::error::パラメータ $PARAMETER_NAME の種類が SecureString ではない（${type:-不明}）。秘密の値は SecureString に置く"
+          exit 1
+        fi
+        # 改行の有無は jq で値そのものを見る（$(...) は末尾の改行を落とすため）
+        multiline="$(printf '%s' "$json" | jq -r '(.Parameter.Value // "") | contains("\n") or contains("\r")')"
+        if [ "$multiline" != "false" ]; then
+          json=""
+          echo "::error::パラメータ $PARAMETER_NAME の値が複数行。1 行の値だけを扱う"
+          exit 1
+        fi
+        value="$(printf '%s' "$json" | jq -r '.Parameter.Value // ""')"
+        json=""
+        if [ -z "$value" ]; then
+          echo "::error::パラメータ $PARAMETER_NAME の値が空"
+          exit 1
+        fi
+        echo "::add-mask::$value"
+        printf '%s=%s\n' "$ENV_NAME" "$value" >> "$GITHUB_ENV"
+        value=""
+        echo "パラメータ $PARAMETER_NAME の値を、伏せてから環境変数 $ENV_NAME に入れた"
