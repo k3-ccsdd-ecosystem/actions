@@ -318,6 +318,7 @@ jobs:
 - fe と be は、`<git-base-url>/<リポジトリ>.git` から固定先のコミットだけを `git fetch --depth=1` で取り出し、`lock-file` だけを読む。git の設定を読まず（`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、`credential.helper` を空）、認証情報を使わない。依存を入れない。公開のリポジトリでなければ取り出せずに失敗する
 - 入力記録はあるが行が読めない、取り出せない、`lock-file` が無いときは、失敗のモードによらず step を失敗にする（設定の誤りのため）
 - Trivy は、`GITHUB_TOKEN` などの環境変数を渡さず（`env -i`）、`--skip-version-check --disable-telemetry` で動かす。脆弱性の DB と検査の規則の束は `$RUNNER_TEMP/trivy-scan-cache` に置き、同じ job の 2 回目からは取得し直さない。取得の失敗（レート制限など）に備えて、Trivy を 3 回まで試す
+- 部品が使う runner のコマンドは、Trivy のほかに curl、git、jq、yq（mikefarah/yq。除外のファイルを JSON にして読むため。ubuntu-latest にあることを自己試験で確かめた）
 
 #### 失敗のモード
 
@@ -343,7 +344,7 @@ vulnerabilities:
     expired_at: 2027-06-30
 ```
 
-- Trivy の `.trivyignore.yaml` の形（[Filtering](https://trivy.dev/latest/docs/configuration/filtering/)。実験的な機能）のうち、`misconfigurations` と `vulnerabilities` だけを使う。部品が確かめるのは、`id` があること、`statement` が `THR-<n>` で始まること、`expired_at` が引用符なしの `yyyy-mm-dd` であること。ほかの種類（`secrets` など）は形の違う除外とする
+- Trivy の `.trivyignore.yaml` の形（[Filtering](https://trivy.dev/latest/docs/configuration/filtering/)。実験的な機能）のうち、`misconfigurations` と `vulnerabilities` だけを使う。部品が確かめるのは、`id` があること、`statement` が `THR-<n>` で始まること、`expired_at` が `yyyy-mm-dd` であること（Trivy の例のとおり引用符なしで書く。引用符付きの日付を Trivy が読むかは未確認）。ほかの種類（`secrets` など）は形の違う除外とする
 - `paths`（リポジトリのルートからのパス。lock ファイルは `fe/package-lock.json`・`be/package-lock.json`）と `purls` も Trivy の決まりどおりに使える
 - 期限切れ: `expired_at` が今日（UTC）以前。Trivy はその日の 0 時（UTC）を過ぎた除外を使わないため、指摘が戻り、加えて部品が `expiredIgnores` に出す。指摘が無くなっていても、期限切れの除外があれば失敗のモードで失敗する（見直しを促すため）
 
@@ -352,7 +353,7 @@ vulnerabilities:
 部品は、ログに接頭辞 `ccsdd-result ` の 1 行の JSON を出し、同じ JSON を出力 `result-line` に入れる。
 
 ```text
-ccsdd-result {"part":"trivy-scan","result":"fail","failed":true,"enforce":true,"enforceBy":"gate-11","trivyVersion":"0.77.0","severity":["HIGH","CRITICAL"],"includeDevDeps":false,"total":2,"ignored":1,"expiredIgnores":[{"id":"CVE-2021-44906","statement":"THR-4 受容（決めた人）","expiredAt":"2026-12-01"}],"invalidIgnores":[],"targets":[{"target":"iac","dirs":["envs","modules","controls"],"findings":[{"id":"AWS-0107","severity":"CRITICAL","location":"modules/network/main.tf:17","title":"<Trivy の題>"}]},{"target":"fe","input":"6-3","repository":"<owner>/<fe>","commit":"<40 桁>","findings":[]},{"target":"be","input":"5-7","repository":"<owner>/<be>","commit":"<40 桁>","findings":[{"id":"CVE-2021-44906","severity":"CRITICAL","location":"minimist@1.2.5","title":"<Trivy の題>","fixed":"1.2.6"}]}],"skipped":[]}
+ccsdd-result {"part":"trivy-scan","result":"fail","failed":true,"enforce":true,"enforceBy":"gate-11","trivyVersion":"0.77.0","severity":["HIGH","CRITICAL"],"includeDevDeps":false,"total":2,"ignored":1,"expiredIgnores":[{"id":"CVE-2021-44906","statement":"THR-4 受容（決めた人）","expiredAt":"2026-12-01"}],"invalidIgnores":[],"targets":[{"target":"iac","dirs":["envs","modules","controls"],"findings":[{"id":"AWS-0107","severity":"HIGH","location":"modules/network/main.tf:17","title":"<Trivy の題>"}]},{"target":"fe","input":"6-3","repository":"<owner>/<fe>","commit":"<40 桁>","findings":[]},{"target":"be","input":"5-7","repository":"<owner>/<be>","commit":"<40 桁>","findings":[{"id":"CVE-2021-44906","severity":"CRITICAL","location":"minimist@1.2.5","title":"<Trivy の題>","fixed":"1.2.6, 0.2.4"}]}],"skipped":[]}
 ```
 
 | 項目 | 内容 |
@@ -366,7 +367,7 @@ ccsdd-result {"part":"trivy-scan","result":"fail","failed":true,"enforce":true,"
 | `expiredIgnores` | 期限切れの除外（`id`、`statement`、`expiredAt`） |
 | `invalidIgnores` | 形の違う除外（`id`、`reason`） |
 | `targets` | 対象ごとの指摘。`iac` は `dirs`、`fe`・`be` は `input`・`repository`・`commit` を持つ |
-| `targets[].findings[]` | `id`（Trivy の ID。設定は `AWS-<番号>` の形、脆弱性は `CVE-…` か `GHSA-…`）、`severity`、`location`（設定はファイルと行、脆弱性は `<パッケージ>@<版>`）、`title`、`fixed`（脆弱性だけ。直った版。無ければ `null`） |
+| `targets[].findings[]` | `id`（Trivy の ID。設定は `AWS-<番号>` の形、脆弱性は `CVE-…` か `GHSA-…`）、`severity`、`location`（設定はファイルと行、脆弱性は `<パッケージ>@<版>`）、`title`、`fixed`（脆弱性だけ。直った版で、Trivy の `FixedVersion` のまま（複数はカンマ区切り）。無ければ `null`） |
 | `skipped` | 検査しなかった対象と理由（`target` は `iac` か `lock`） |
 
 - core の 11-1 の skill は、この行を `gh run view <番号> --log --job <job の ID>` で読む
@@ -400,7 +401,17 @@ jobs:
 
 #### 実装で確かめたこと（Trivy 0.77.0）
 
-（自己試験の結果で埋める）
+根拠は、特に書かなければ自己試験（`self-test-trivy-scan`）のログと結果の行。
+
+- ローカルのモジュール: `terraform init` なしで、`envs/<環境>/` から呼ぶローカルのモジュールを、呼び出し側が渡す値で評価する。見本では、既定値の無い変数 `ingress_cidrs` を `envs/dev` から `["0.0.0.0/0"]` で渡した `modules/network` の規則が `AWS-0107` になり、`location` はモジュールのファイルと行（`modules/network/main.tf:17`）。`envs/` から呼ばれるモジュールは単独のルートとしては検査しない（ログの `Scanning root module file_path="envs/dev"`）。リモートのモジュール（registry や git）の扱いは未確認
+- lock ファイル: `node_modules` なしで `package-lock.json`（lockfileVersion 3）だけを検査できる（ログに出る `Run "npm install" to collect the license information` はライセンスの情報についてで、脆弱性の検出は行われる）。開発の依存（`"dev": true`）は既定で含まない（ログの `Suppressing dependencies for development and testing`。見本の fe の開発の依存 `minimist@1.2.5` の CVE-2021-44906 は、`include-dev-deps: true` のときだけ出る）
+- 脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db:2` から認証なしで取得した（ログ）。取得先の既定は `mirror.gcr.io/aquasec/trivy-db:2`、だめなら `ghcr.io/aquasecurity/trivy-db:2`（`--db-repository` の既定。0.77.0 の CLI の参照）。検査の規則の束も認証なしで取得した（ログの `Downloading the checks bundle`）。取得先はログに出ず、既定は `mirror.gcr.io/aquasec/trivy-checks:2`（`--checks-bundle-repository` の既定）。同じ job の 2 回目からは、キャッシュの DB と束を使う（ログの `Using existing checks from cache`）
+- レート制限: 自己試験では取得は 1 回で成功し、部品の 3 回までの試し直しは動かなかった。GitHub-hosted runner でレート制限に当たるかは未確認。部品は試し直しで備え、DB は既定で 2 つの取得先を持つ
+- 除外: `--ignorefile` の `.trivyignore.yaml` は、設定の検査（`misconfigurations` の `AWS-0095`、`AWS-0107`）と脆弱性の検査（`vulnerabilities` の CVE）の両方に効く。除外で消えた指摘は、`--show-suppressed` で Result ごとの `ExperimentalModifiedFindings`（`Type`、`Status: "ignored"`、`Statement`、`Source`（除外のファイルの絶対パス）、`Finding`）に出る（設定の検査の分も出る）
+- 期限切れ: `expired_at` を過ぎた指摘は除外に使われず、指摘が戻る（見本の CVE-2021-44906。`ignored` が 1 減る）。Trivy 自身は期限切れを失敗にしないため、部品が `.trivyignore.yaml` を読んで `expiredIgnores` に出し、失敗のモードで失敗にする
+- JSON の出力の形: `{SchemaVersion: 2, ArtifactType: "filesystem", Results: [...]}`。Result は `Target`（作業用のディレクトリからのパス。lock は `fe/package-lock.json`、設定は指摘のあるファイルか、指摘の無いルートのモジュールのディレクトリ `envs/dev`）、`Class`（`config` か `lang-pkgs`）、`Type`（`terraform` か `npm`）と、`Misconfigurations`、`Vulnerabilities`、`MisconfSummary`、`Packages`、`ExperimentalModifiedFindings`。設定の指摘は `ID`（`AWS-0107` の形。`AVD-` の接頭辞も `AVDID` も無い）、`Title`、`Severity`、`Status`、`CauseMetadata`（`StartLine` など）ほか。脆弱性の指摘は `VulnerabilityID`、`PkgName`、`InstalledVersion`、`FixedVersion`、`Severity`、`Title` ほか
+- 検査の規則の中身: 0.77.0 の `AWS-0107` は SSH と RDP の 0.0.0.0/0 からの受け付けだけを指摘し（題 `Security groups should not allow unrestricted ingress to SSH or RDP from any IP address.`、重大度 HIGH）、443 番の 0.0.0.0/0 は指摘しない（自己試験の最初の実行で、443 番の見本に指摘が出なかった）。脅威モデリング（11-1）は、Trivy の指摘が無いことを、公開の入口が安全なことの根拠にしない
+- lock ファイルの見本の lodash 4.17.20 には、CVE-2021-23337 に加えて CVE-2026-4800（HIGH）が出る。DB の更新で指摘は増えうるため、自己試験の除外の見本は、そのとき出る ID をすべて書く（DB の更新で自己試験が失敗したら、ログの ID を見本の除外に足す）
 
 ## 4. 版の上げ方
 
