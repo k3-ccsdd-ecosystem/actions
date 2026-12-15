@@ -150,3 +150,108 @@ jobs:
           persist-credentials: false
       - name: 値の取り出しと合格の条件の比較
         run: bash test/newrelic-nrql/assert.sh
+
+  # trivy-scan: 指摘の出る見本・出ない見本・除外・期限切れの除外・判定記録の有無での失敗の切り替えを確かめる。
+  # fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（file://）。外部への要求は Trivy のバイナリと、脆弱性の DB と検査の規則の束の取得だけ
+  self-test-trivy-scan:
+    name: self-test-trivy-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 見本を組み立てる
+        run: |
+          bash test/trivy-scan/assemble.sh report vuln vuln
+          bash test/trivy-scan/assemble.sh enforce vuln vuln
+          bash test/trivy-scan/assemble.sh override vuln vuln
+          bash test/trivy-scan/assemble.sh ignored vuln vuln
+          bash test/trivy-scan/assemble.sh expired vuln vuln
+          bash test/trivy-scan/assemble.sh clean clean clean
+          bash test/trivy-scan/assemble.sh dev vuln vuln
+          bash test/trivy-scan/assemble.sh no-inputs clean none
+          bash test/trivy-scan/assemble.sh invalid clean none
+      - name: 指摘の出る見本（判定記録なし）
+        id: report
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/report
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+      - name: 指摘の出る見本（判定記録あり）
+        id: enforce
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/enforce
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+      - name: 判定記録があっても fail-on-findings が false
+        id: override
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/override
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+          fail-on-findings: "false"
+      - name: 除外で指摘が消える見本
+        id: ignored
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/ignored
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+      - name: 期限の切れた除外の見本
+        id: expired
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/expired
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+      - name: 指摘の無い見本
+        id: clean
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/clean
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+      - name: 開発の依存を含める
+        id: dev
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/dev
+          git-base-url: file://${{ runner.temp }}/trivy-scan-git
+          include-dev-deps: "true"
+      - name: 入力記録が無い見本
+        id: no-inputs
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/no-inputs
+      - name: 形の違う除外の見本
+        id: invalid
+        continue-on-error: true
+        uses: ./trivy-scan
+        with:
+          root: .selftest/invalid
+      - name: 結果の行と失敗の切り替えを確かめる
+        env:
+          REPORT: ${{ steps.report.outputs.result-line }}
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          ENFORCE: ${{ steps.enforce.outputs.result-line }}
+          ENFORCE_OUTCOME: ${{ steps.enforce.outcome }}
+          OVERRIDE: ${{ steps.override.outputs.result-line }}
+          OVERRIDE_OUTCOME: ${{ steps.override.outcome }}
+          IGNORED: ${{ steps.ignored.outputs.result-line }}
+          IGNORED_OUTCOME: ${{ steps.ignored.outcome }}
+          EXPIRED: ${{ steps.expired.outputs.result-line }}
+          EXPIRED_OUTCOME: ${{ steps.expired.outcome }}
+          CLEAN: ${{ steps.clean.outputs.result-line }}
+          CLEAN_OUTCOME: ${{ steps.clean.outcome }}
+          DEV: ${{ steps.dev.outputs.result-line }}
+          DEV_OUTCOME: ${{ steps.dev.outcome }}
+          NO_INPUTS: ${{ steps.no-inputs.outputs.result-line }}
+          NO_INPUTS_OUTCOME: ${{ steps.no-inputs.outcome }}
+          INVALID: ${{ steps.invalid.outputs.result-line }}
+          INVALID_OUTCOME: ${{ steps.invalid.outcome }}
+        run: bash test/trivy-scan/assert.sh
