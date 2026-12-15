@@ -28,6 +28,7 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示 | `plan` | F9-6 | infra |
 | `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
 | `terraform-output` | 1 つの環境の秘密でない IaC の出力（公開の URL）を読み、後の job へ渡す | `outputs` | F9-7 | infra |
+| `ssm-parameter-env` | SSM Parameter Store の SecureString を復号して読み、値を伏せて後の step の環境変数に入れる | `plan`、`apply` | F9-6、F9-7 | infra |
 | `build-node` | 入力記録で固定した fe か be のコミットのビルドと、配布物の artifact | `build-fe`、`build-be` | F9-7 | infra |
 | `deploy-static-s3` | fe の artifact の S3 への同期と、CloudFront の無効化 | `deploy-fe` | F9-7 | infra |
 | `deploy-ec2-ssm` | be の artifact の、Run Command での EC2 への配置と再起動 | `deploy-be` | F9-7 | infra |
@@ -95,12 +96,15 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 | `terraform-plan` | `root`、`environments`（空は全環境）、`state-bucket`、`github-token`（空はコメントしない）、`terraform-version` | `changed` | `contents: read`、`id-token: write`、`pull-requests: write` | plan 用のロール |
 | `terraform-apply` | `root`、`environment`（必須）、`state-bucket`（必須）、`terraform-version` | なし | `contents: read`、`id-token: write` | apply 用のロール |
 | `terraform-output` | `root`、`environment`（必須）、`state-bucket`（必須）、`names`（必須）、`terraform-version` | `values`（JSON） | `contents: read`、`id-token: write` | plan 用のロール |
+| `ssm-parameter-env` | `parameter-name`（必須）、`env-name`（必須）、`region`（空は認証の step のリージョン） | なし（環境変数） | `contents: read`、`id-token: write` | 呼び出す job のロール |
 | `build-node` | `root`、`inputs-record`（`docs/07-nfr/inputs.md`）、`input-id`（必須）、`name`（必須）、`package`（必須。`build-output` か `app`）、`build-directory`（`dist`）、`build-env`（空）、`node-version`（`24`）、`retention-days`（`1`） | `repository`、`commit`、`artifact` | `contents: read` だけ | しない（決まり） |
 | `deploy-static-s3` | `root`、`environment`（必須）、`state-bucket`（必須）、`commit`（必須）、`artifact-prefix`（`fe`）、`bucket-output`（`fe_bucket_name`）、`distribution-output`（`fe_distribution_id`）、`terraform-version` | `commit`、`invalidation-id` | `contents: read`、`id-token: write` | apply 用のロール |
 | `deploy-ec2-ssm` | `root`、`environment`（必須）、`state-bucket`（必須）、`commit`（必須）、`artifact-prefix`（`be`）、`instance-output`（`be_instance_id`）、`artifact-bucket-output`（`be_artifact_bucket_name`）、`app-directory`（`/opt/app`）、`service`（`app`）、`timeout-seconds`（`600`）、`terraform-version` | `commit`、`command-id` | `contents: read`、`id-token: write` | apply 用のロール |
 | `smoke` | `root`、`environment`（必須）、`state-bucket`（必須）、`table`（`docs/08-infra/environments.md`）、`stage-branch`（`stage-8`）、`attempts`（`10`）、`interval-seconds`（`15`）、`terraform-version` | `result` | `contents: read`、`id-token: write` | plan 用のロール |
 
 - 環境は `envs/<環境>/` のうち `*.tf` を持つディレクトリ。環境が無ければ、`terraform-check` と `terraform-plan` は検査せずに合格する（雛形の状態）
+- `terraform-check` は、`modules/<モジュール>/` と `observability/<モジュール>/`（監視の SaaS のリソース。core の段階 9 の設計）を、整形の検査と、モジュールごとの tflint（同じ形）にかける。`observability/` が無ければ `modules/` だけを検査する
+- `ssm-parameter-env` は、AWS の認証の step の後に置き、SecureString（種類が違えばエラー）を `--with-decryption` で読み、値を `::add-mask::` で伏せてから `GITHUB_ENV` に `<env-name>=<値>` を書く。後の step（Terraform を動かす部品を含む）がその環境変数を読む。値は 1 行に限り（複数行と空はエラー）、ログに出さない。読めないときは、AWS CLI のエラー出力（ロールの ARN とアカウント ID を含む）を出さず、エラーのコードから名前の問題か権限の問題かを示す。ロールに要る権限は、パラメータの `ssm:GetParameter`（鍵が AWS 管理の鍵でなければ `kms:Decrypt` も）
 - `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
 - `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレスだけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
 - `terraform-check` の `expect-environment` は、手入力の環境の名前を、environment を参照する job の前に確かめるために使う（存在しない名前の environment を参照すると、GitHub は保護の無い environment を作る）
