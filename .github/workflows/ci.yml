@@ -151,6 +151,55 @@ jobs:
       - name: 値の取り出しと合格の条件の比較
         run: bash test/newrelic-nrql/assert.sh
 
+  # terraform-plan: plan の JSON の見本からの変更の行の取り出しと、部品を test/terraform-plan/ok/ の見本（terraform_data とローカルの state。
+  # backend も AWS の provider も使わない）に対して動かした出力を確かめる。外部への要求は Terraform のバイナリの取得（hashicorp/setup-terraform）だけ
+  self-test-terraform-plan:
+    name: self-test-terraform-plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: plan の JSON の見本から変更の行を取り出す
+        run: bash test/terraform-plan/assert.sh rows
+      - name: 全環境（リソースの変更あり、出力だけの変更、変更なし）
+        id: all
+        uses: ./terraform-plan
+        with:
+          root: test/terraform-plan/ok
+          state-bucket: local-state-sample
+      - name: 出力だけの変更と変更なし
+        id: outputs
+        uses: ./terraform-plan
+        with:
+          root: test/terraform-plan/ok
+          environments: nochange outputs
+          state-bucket: local-state-sample
+      - name: 変更なし
+        id: nochange
+        uses: ./terraform-plan
+        with:
+          root: test/terraform-plan/ok
+          environments: nochange
+          state-bucket: local-state-sample
+      - name: 環境が無い（envs/ の無いディレクトリ）
+        id: noenv
+        uses: ./terraform-plan
+        with:
+          root: test/terraform-plan/json
+          state-bucket: local-state-sample
+      - name: 出力を確かめる
+        env:
+          ALL_CHANGED: ${{ steps.all.outputs.changed }}
+          ALL_ENVS: ${{ steps.all.outputs.changed-environments }}
+          OUTPUTS_CHANGED: ${{ steps.outputs.outputs.changed }}
+          OUTPUTS_ENVS: ${{ steps.outputs.outputs.changed-environments }}
+          NOCHANGE_CHANGED: ${{ steps.nochange.outputs.changed }}
+          NOCHANGE_ENVS: ${{ steps.nochange.outputs.changed-environments }}
+          NOENV_CHANGED: ${{ steps.noenv.outputs.changed }}
+          NOENV_ENVS: ${{ steps.noenv.outputs.changed-environments }}
+        run: bash test/terraform-plan/assert.sh outputs
+
   # trivy-scan: 指摘の出る見本・出ない見本・除外・期限切れの除外・判定記録の有無での失敗の切り替えを確かめる。
   # fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（file://）。外部への要求は Trivy のバイナリと、脆弱性の DB と検査の規則の束の取得だけ
   self-test-trivy-scan:
