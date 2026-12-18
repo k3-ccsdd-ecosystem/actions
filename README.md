@@ -25,7 +25,7 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `pr-body` | 実装の PR の本文（Issue の ID の継承） | `pr-body` | F2-5 | fe、be、infra |
 | `close-issues` | 既定のブランチ以外へマージした PR の本文の closing keywords の Issue を閉じる | `close-issues` | F1-6 | fe、be |
 | `terraform-check` | IaC の静的検査（整形、backend なしの初期化と検証、tflint） | `iac-check` | F9-6 | infra |
-| `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示 | `plan` | F9-6 | infra |
+| `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示、変更のある環境の一覧 | `plan` | F9-6 | infra |
 | `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
 | `terraform-output` | 1 つの環境の秘密でない IaC の出力（公開の URL）を読み、後の job へ渡す | `outputs` | F9-7 | infra |
 | `ssm-parameter-env` | SSM Parameter Store の SecureString を復号して読み、値を伏せて後の step の環境変数に入れる | `plan`、`apply` | F9-6、F9-7 | infra |
@@ -98,7 +98,7 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 | 部品 | 入力（既定） | 出力 | 権限 | 認証 |
 |---|---|---|---|---|
 | `terraform-check` | `root`（`.`）、`terraform-version`（`1.14.7`）、`tflint-version`（`v0.66.0`）、`github-token`（空）、`expect-environment`（空） | `environments` | `contents: read` | 要らない |
-| `terraform-plan` | `root`、`environments`（空は全環境）、`state-bucket`、`github-token`（空はコメントしない）、`terraform-version` | `changed` | `contents: read`、`id-token: write`、`pull-requests: write` | plan 用のロール |
+| `terraform-plan` | `root`、`environments`（空は全環境）、`state-bucket`、`github-token`（空はコメントしない）、`terraform-version` | `changed`、`changed-environments`（JSON 配列） | `contents: read`、`id-token: write`、`pull-requests: write` | plan 用のロール |
 | `terraform-apply` | `root`、`environment`（必須）、`state-bucket`（必須）、`terraform-version` | なし | `contents: read`、`id-token: write` | apply 用のロール |
 | `terraform-output` | `root`、`environment`（必須）、`state-bucket`（必須）、`names`（必須）、`terraform-version` | `values`（JSON） | `contents: read`、`id-token: write` | plan 用のロール |
 | `ssm-parameter-env` | `parameter-name`（必須）、`env-name`（必須）、`region`（空は認証の step のリージョン） | なし（環境変数） | `contents: read`、`id-token: write` | 呼び出す job のロール |
@@ -114,7 +114,38 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 - `terraform-check` は、`modules/<モジュール>/` と `observability/<モジュール>/`（監視の SaaS のリソース。core の段階 9 の設計）と `controls/<モジュール>/`（段階 11 の対策と予算アラートのリソース。core の段階 11 の設計）を、整形の検査と、モジュールごとの tflint（同じ形）にかける。`observability/` と `controls/` は、無ければ検査しない
 - `ssm-parameter-env` は、AWS の認証の step の後に置き、SecureString（種類が違えばエラー）を `--with-decryption` で読み、値を `::add-mask::` で伏せてから `GITHUB_ENV` に `<env-name>=<値>` を書く。後の step（Terraform を動かす部品を含む）がその環境変数を読む。値は 1 行に限り（複数行と空はエラー）、ログに出さない。読めないときは、AWS CLI のエラー出力（ロールの ARN とアカウント ID を含む）を出さず、エラーのコードから名前の問題か権限の問題かを示す。ロールに要る権限は、パラメータの `ssm:GetParameter`（鍵が AWS 管理の鍵でなければ `kms:Decrypt` も）
 - `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
-- `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレスだけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
+- `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレス、変更のある出力の操作と名前だけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
+- `terraform-plan` と `terraform-apply` の plan と apply は、state のロックが取れなければ 5 分まで待つ（`-lock-timeout=5m`。core の L407）。PR の plan もロックを取り、`-lock=false` は使わない。5 分待っても取れなければ失敗する。init（バックエンドの移行をしない）と output はロックを取らないため付けない
+- `terraform-plan` の出力の意味（core の L401）
+
+  | 出力 | 値 | 数える変更 |
+  |---|---|---|
+  | `changed` | どれかの環境に変更があれば `true`、無ければ `false` | リソースの追加・変更・削除・置き換え |
+  | `changed-environments` | 変更のある環境の名前の JSON 配列（例 `["dev"]`）。無ければ `[]` | リソースの変更に加えて、出力の追加・変更・削除 |
+
+  - 数えないもの: plan の JSON（`terraform show -json`）の `resource_changes` の `no-op` と `read`、`output_changes` の `no-op`
+  - 環境が無く plan しなかったときは、`changed` は空、`changed-environments` は `[]`
+  - plan が失敗した環境は `changed-environments` に入らず、部品は失敗する
+  - 出力も数えるのは、デプロイの workflow が state の出力を読むため（出力だけを足す変更も apply する）
+- apply の workflow で、変更のある環境だけを apply する呼び方（job `plan` は matrix にせずに全環境を plan し、一覧が `[]` なら job `apply` は動かず承認待ちにならない）
+
+  ```yaml
+  plan:
+    outputs:
+      changed-environments: ${{ steps.plan.outputs.changed-environments }}
+    steps:
+      - id: plan
+        uses: k3-ccsdd-ecosystem/actions/terraform-plan@<40 桁のコミット SHA>
+        with:
+          state-bucket: ${{ secrets.TF_STATE_BUCKET }}
+  apply:
+    needs: plan
+    if: needs.plan.outputs.changed-environments != '[]'
+    strategy:
+      matrix:
+        environment: ${{ fromJSON(needs.plan.outputs.changed-environments) }}
+    environment: ${{ matrix.environment }}
+  ```
 - `terraform-check` の `expect-environment` は、手入力の環境の名前を、environment を参照する job の前に確かめるために使う（存在しない名前の environment を参照すると、GitHub は保護の無い environment を作る）
 - `build-node` は、入力記録の「固定する参照先」の表から `input-id` の行のリポジトリとコミットを読んでビルドし、配布物を artifact `<name>-<コミット>` に上げる（`.git` と `.env` 系を含めない）。デプロイの部品は、ビルドの job の出力 `commit` を受け取り、同じ名前の artifact を取り出す
 - ロールバック（前に成功した実行の再実行）は Re-run all jobs で行う。ビルドの job からやり直すため、artifact の保持期限（既定 1 日）を過ぎていても動く
@@ -450,13 +481,14 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 | 部品のファイル | 部品が `"$ACTION_DIR/<ファイル>"` で呼ぶファイルが無い。シェルのスクリプトが `bash -n` を通らない。jq のモジュールが読み込めない |
 
 - 部品の動きは、原則として部品の版を上げる雛形の PR（4 の 2）で、雛形の CI が新しい部品で検査を実行して確かめる
-- `k6-run`、`newrelic-nrql`、`trivy-scan` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない。例外は `trivy-scan` の、Trivy のバイナリ（GitHub のリリース）と、脆弱性の DB と検査の規則の束（OCI のレジストリ）の取得だけ
+- `k6-run`、`newrelic-nrql`、`terraform-plan`、`trivy-scan` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない。例外は `terraform-plan` の Terraform のバイナリ（`hashicorp/setup-terraform`）の取得と、`trivy-scan` の、Trivy のバイナリ（GitHub のリリース）と、脆弱性の DB と検査の規則の束（OCI のレジストリ）の取得だけ
 
 | job | 確かめること |
 |---|---|
 | `self-test-k6-check (<見本>)` | `k6-run` の検査のモードが、合格する見本を通し、決まりと上限に反する見本を期待するコードで止める |
 | `self-test-k6-run` | `k6-run` の実行のモードを、job の中で起動した localhost の HTTP サーバに対して動かし、結果の行を読む |
 | `self-test-newrelic-nrql` | `newrelic-nrql` の、応答の JSON からの値の取り出しと合格の条件の比較 |
+| `self-test-terraform-plan` | `terraform-plan` の、plan の JSON からの変更の行の取り出し（リソースの変更あり・出力だけの変更・変更なし）と、出力 `changed`・`changed-environments`。環境は `terraform_data` とローカルの state の見本で、backend も AWS の provider も使わない |
 | `self-test-trivy-scan` | `trivy-scan` の、指摘の出る見本・出ない見本・除外で消える見本・期限の切れた除外・形の違う除外・`gates/gate-11.md` の有無と `fail-on-findings` での失敗の切り替え・開発の依存・入力記録の無い見本。fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（`git-base-url: file://…`） |
 
 - 自己試験の job は ruleset の必須のステータスチェックに入れていない（7）。必須にするときは `main.json` を直して適用し直す

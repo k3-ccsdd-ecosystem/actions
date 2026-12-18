@@ -56,7 +56,8 @@ runs:
         planfile="$RUNNER_TEMP/apply-$ENVIRONMENT.tfplan"
         trap 'rm -f "$planfile"' EXIT
         terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET"
-        terraform -chdir="$dir" plan -input=false -no-color -out="$planfile"
+        # state のロックが取れなければ 5 分まで待つ（core の L407。-lock=false は使わない）
+        terraform -chdir="$dir" plan -input=false -no-color -lock-timeout=5m -out="$planfile"
         {
           printf '## terraform apply: `%s`\n\n' "$dir"
           printf '| 操作 | アドレス |\n|---|---|\n'
@@ -67,4 +68,4 @@ runs:
                 | "| \(if $a == "create" then "追加" elif $a == "update" then "変更" elif $a == "delete" then "削除" else "置き換え" end) | `\(.address | gsub("`"; ""))` |"'
           printf '\n'
         } >> "$GITHUB_STEP_SUMMARY"
-        terraform -chdir="$dir" apply -input=false -no-color "$planfile"
+        terraform -chdir="$dir" apply -input=false -no-color -lock-timeout=5m "$planfile"
