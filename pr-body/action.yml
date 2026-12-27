@@ -34,10 +34,11 @@ runs:
         fi
         number="${BASH_REMATCH[1]}"
         gh issue view "$number" --json number,title,body,comments > "$RUNNER_TEMP/issue.json"
-        # 依頼の取り込みの行と書き手は gate-checker が判定する。ここでは、コメントの本文の #<番号> をすべて集め、
-        # 読めた Issue を渡す（core の docs/reference/process/gates.md の「依頼の取り込みの読み方」）
+        # どの行が依頼の取り込みの行かは gate-checker が判定する。ここでは、書き手の条件（OWNER、MEMBER、COLLABORATOR）に
+        # 合うコメントの本文の #<番号> をすべて集め、読めた Issue を渡す（core の docs/reference/process/gates.md の「依頼の取り込みの読み方」）。
+        # 書き手の条件に合わないコメントの番号を読まないのは、誰でも書けるコメントで API の呼び出しを増やさせないため
         : > "$RUNNER_TEMP/request-issues.jsonl"
-        for n in $(jq -r '.comments[]?.body' "$RUNNER_TEMP/issue.json" | grep -oE '#[0-9]+' | tr -d '#' | sort -un || true); do
+        for n in $(jq -r '.comments[]? | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | .body' "$RUNNER_TEMP/issue.json" | grep -oE '#[0-9]+' | tr -d '#' | sort -un || true); do
           gh issue view "$n" --json number,title,state,url >> "$RUNNER_TEMP/request-issues.jsonl" \
             || echo "::warning::#$n を読めないため、依頼の Issue として渡さない"
         done
