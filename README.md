@@ -76,6 +76,7 @@ jobs:
 - `root` は製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）。`core-lock` は配布元の core を作業ディレクトリの `core` に取り出すため、製品のリポジトリを `core` と別の場所（既定 `product`）に取り出す
 - 部品は Node.js 24 を用意してから、製品のリポジトリの `.ccsdd/gate-checker/` と、`core.lock` のコミットの core の配布スクリプトを呼ぶ
 - `pr-body` は、PR を出す先が Issue のラベルの作業ブランチ `stage-<n>` でなく、リモートに `stage-<n>` があるときは、その先端を取り出して gate-checker の `--defs-root` に渡す（ID の定義も読む）。製品の gate-checker が `--defs-root` を持たないときは渡さず、警告を出す
+- `pr-body` は、実装の Issue のコメントの本文にある `#<番号>` の Issue をすべて読み、gate-checker の `--request-issues` に渡す（読めない番号は渡さず、警告を出す）。どれが依頼の取り込みの行かは gate-checker が決める。製品の gate-checker が `--request-issues` を持たないときは渡さず、警告を出す
 
 ### infra の部品
 
