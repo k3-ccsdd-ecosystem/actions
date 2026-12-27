@@ -496,7 +496,7 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 
 ## 7. リポジトリの設定
 
-main の ruleset と、secret scanning と push protection は、リポジトリの設定でファイルからは効かない。所有者（リポジトリの管理者）が、このリポジトリのクローンのルートで 1 回だけ適用する（core の L233、L234、L268）。
+main の ruleset、secret scanning と push protection、外部の貢献者の workflow の実行の承認は、リポジトリの設定でファイルからは効かない。所有者（リポジトリの管理者）が、このリポジトリのクローンのルートで 1 回だけ適用する（core の L233、L234、L268、L306）。
 
 定義（`.github/rulesets/main.json`）を変える PR をマージした後は、下のコマンドではなく、[core の保守の「リポジトリの設定の適用」](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/how-to/maintain.md)の手順で、ruleset を適用し直す（core の L428）。
 
@@ -504,11 +504,14 @@ main の ruleset と、secret scanning と push protection は、リポジトリ
 |---|---|
 | ruleset `main`（`.github/rulesets/main.json`） | main の削除と force push の禁止、PR の必須（承認の件数 0）、必須のステータスチェック `check-actions`、bypass なし |
 | secret scanning と push protection | 秘密情報を含む push を GitHub が拒否する。公開リポジトリでは GitHub Secret Protection なしで使える |
+| 外部の貢献者の workflow の実行の承認 | リポジトリのメンバーでない人のフォークからの PR の workflow を、所有者が承認するまで動かさない（画面では Settings > Actions > General の「Require approval for all external contributors」） |
 
 ```bash
 gh api -X POST repos/k3-ccsdd-ecosystem/actions/rulesets --input .github/rulesets/main.json
 gh api repos/k3-ccsdd-ecosystem/actions/rulesets --jq '.[].name'   # main が出る
 gh api -X PATCH repos/k3-ccsdd-ecosystem/actions -f 'security_and_analysis[secret_scanning][status]=enabled' -f 'security_and_analysis[secret_scanning_push_protection][status]=enabled' --jq '.security_and_analysis | [.secret_scanning.status, .secret_scanning_push_protection.status]'   # ["enabled","enabled"] が出る
+gh api -X PUT repos/k3-ccsdd-ecosystem/actions/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
+gh api repos/k3-ccsdd-ecosystem/actions/actions/permissions/fork-pr-contributor-approval --jq .approval_policy   # all_external_contributors が出る
 ```
 
 - 適用の後は、main への変更は「版の上げ方」の 1 のとおり、ブランチと PR で行う（main への直接の push は拒否される）
