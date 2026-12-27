@@ -1,5 +1,5 @@
 name: pr-body
-description: 実装の PR（issue-<番号> から）の本文を、Issue と、Issue のラベル stage-<n> の段階の完了条件で検査する（gate-check --pr-body）
+description: 実装の PR（issue-<番号> から）の本文を、Issue と、Issue が取り込む依頼の Issue と、Issue のラベル stage-<n> の段階の完了条件で検査する（gate-check --pr-body）
 
 # 呼び出し側の job が持つもの: job の名前 pr-body（必須のステータスチェックの名前）、
 # トリガー（pull_request の opened、edited、reopened、synchronize。本文の編集でも検査し直す）、
@@ -33,7 +33,16 @@ runs:
           exit 1
         fi
         number="${BASH_REMATCH[1]}"
-        gh issue view "$number" --json number,title,body > "$RUNNER_TEMP/issue.json"
+        gh issue view "$number" --json number,title,body,comments > "$RUNNER_TEMP/issue.json"
+        # どの行が依頼の取り込みの行かは gate-checker が判定する。ここでは、書き手の条件（OWNER、MEMBER、COLLABORATOR）に
+        # 合うコメントの本文の #<番号> をすべて集め、読めた Issue を渡す（core の docs/reference/process/gates.md の「依頼の取り込みの読み方」）。
+        # 書き手の条件に合わないコメントの番号を読まないのは、誰でも書けるコメントで API の呼び出しを増やさせないため
+        : > "$RUNNER_TEMP/request-issues.jsonl"
+        for n in $(jq -r '.comments[]? | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | .body' "$RUNNER_TEMP/issue.json" | grep -oE '#[0-9]+' | tr -d '#' | sort -un || true); do
+          gh issue view "$n" --json number,title,state,url >> "$RUNNER_TEMP/request-issues.jsonl" \
+            || echo "::warning::#$n を読めないため、依頼の Issue として渡さない"
+        done
+        jq -s . "$RUNNER_TEMP/request-issues.jsonl" > "$RUNNER_TEMP/request-issues.json"
         stages="$(gh issue view "$number" --json labels --jq '[.labels[].name | select(test("^stage-([1-9]|1[0-2])$")) | ltrimstr("stage-")] | join(" ")')"
         if [ "$(wc -w <<< "$stages")" -ne 1 ]; then
           echo "::error::Issue #$number のラベル stage-<n> がちょうど 1 つではない（${stages:-なし}）"
@@ -86,5 +95,12 @@ runs:
         printf '%s\n' "$BODY" | tr -d '\r' > "$RUNNER_TEMP/pr-body.md"
         defs=()
         if [ -n "$DEFS_ROOT" ]; then defs=(--defs-root "$DEFS_ROOT"); fi
+        requests=()
+        help="$(node .ccsdd/gate-checker/dist/gate-check.mjs --help)"
+        if grep -q -- '--request-issues' <<< "$help"; then
+          requests=(--request-issues "$RUNNER_TEMP/request-issues.json")
+        else
+          echo "::warning::製品の gate-checker が --request-issues を持たない（core への追従の前）ため、依頼の取り込みの行を検査しない"
+        fi
         node .ccsdd/gate-checker/dist/gate-check.mjs --stage "$STAGE" --root . \
-          --pr-body "$RUNNER_TEMP/pr-body.md" --issue "$RUNNER_TEMP/issue.json" "${defs[@]}"
+          --pr-body "$RUNNER_TEMP/pr-body.md" --issue "$RUNNER_TEMP/issue.json" "${defs[@]}" "${requests[@]}"
