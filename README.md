@@ -497,7 +497,7 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 
 main の ruleset と、secret scanning と push protection は、リポジトリの設定でファイルからは効かない。所有者（リポジトリの管理者）が、このリポジトリのクローンのルートで 1 回だけ適用する（core の L233、L234、L268）。
 
-定義（`.github/rulesets/main.json`）を変える PR をマージした後に ruleset を適用し直す手順は、[core の保守の「リポジトリの設定の適用」](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/how-to/maintain.md)にある（core の L428）。
+定義（`.github/rulesets/main.json`）を変える PR をマージした後は、下のコマンドではなく、[core の保守の「リポジトリの設定の適用」](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/how-to/maintain.md)の手順で、ruleset を適用し直す（core の L428）。
 
 | 設定 | 内容 |
 |---|---|
