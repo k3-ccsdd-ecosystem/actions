@@ -2,7 +2,7 @@
 
 CCSDD エコシステムの CI 部品（GitHub Actions の composite action）。
 
-雛形（template-spec、template-fe、template-be、template-infra）と、雛形から作った製品リポジトリの CI は、雛形の種類によらない検査と、infra の IaC とデプロイの手順を、このリポジトリの部品を 40 桁のコミット SHA で固定して呼ぶ。検査の規則（完了条件、配布物の照合）は core の gate-checker と配布スクリプトが持ち、部品はそれを呼ぶだけ。エコシステムの機能の仕様は core の [機能仕様書](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/reference/ecosystem/functions.md) にあり、この README は機能 ID で参照する（部品の共有は F5-6）。
+雛形（template-spec、template-fe、template-be、template-infra、template-app）と、雛形から作った製品リポジトリの CI は、雛形の種類によらない検査と、infra の IaC とデプロイの手順を、このリポジトリの部品を 40 桁のコミット SHA で固定して呼ぶ。検査の規則（完了条件、配布物の照合）は core の gate-checker と配布スクリプトが持ち、部品はそれを呼ぶだけ。エコシステムの機能の仕様は core の [機能仕様書](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/reference/ecosystem/functions.md) にあり、この README は機能 ID で参照する（部品の共有は F5-6）。
 
 この README の構成（初めて読むときは 1 から順に）:
 
@@ -19,11 +19,11 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 
 | 部品 | 検査すること | 呼び出す job の名前 | 機能 ID | 使う雛形 |
 |---|---|---|---|---|
-| `core-lock` | 配布物（`.ccsdd/` と `.claude/`）が `core.lock` と一致する | `core-lock` | F5-3 | spec、fe、be |
-| `gate-check` | PR ごと・main への push ごとの成果物と判定記録 | `gate-check` | F3-5 | spec、fe、be |
-| `stage-issues` | 判定の PR で、段階の実装の Issue がすべて閉じている | `stage-issues` | F3-5 | fe、be |
-| `pr-body` | 実装の PR の本文（Issue の ID の継承） | `pr-body` | F2-5 | fe、be、infra |
-| `close-issues` | 既定のブランチ以外へマージした PR の本文の closing keywords の Issue を閉じる | `close-issues` | F1-6 | fe、be |
+| `core-lock` | 配布物（`.ccsdd/` と `.claude/`）が `core.lock` と一致する | `core-lock` | F5-3 | spec、fe、be、infra、app |
+| `gate-check` | PR ごと・main への push ごとの成果物と判定記録 | `gate-check` | F3-5 | spec、fe、be、infra、app |
+| `stage-issues` | 判定の PR で、段階の実装の Issue がすべて閉じている | `stage-issues` | F3-5 | fe、be、infra、app |
+| `pr-body` | 実装の PR の本文（Issue の ID の継承） | `pr-body` | F2-5 | fe、be、infra、app |
+| `close-issues` | 既定のブランチ以外へマージした PR の本文の closing keywords の Issue を閉じる | `close-issues` | F1-6 | fe、be、infra、app |
 | `terraform-check` | IaC の静的検査（整形、backend なしの初期化と検証、tflint） | `iac-check` | F9-6 | infra |
 | `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示、変更のある環境の一覧 | `plan` | F9-6 | infra |
 | `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
@@ -66,7 +66,7 @@ jobs:
 
 | 部品 | 入力 | トリガー | 権限 | job の `if` | checkout |
 |---|---|---|---|---|---|
-| `core-lock` | `type`（省略可。fe・be は種類を渡す。spec は省略）、`root`（既定 `product`） | `pull_request`、main への `push` | `contents: read` | なし | `path: product`、`persist-credentials: false` |
+| `core-lock` | `type`（省略可。fe・be・infra・app は種類を渡す。spec は省略）、`root`（既定 `product`） | `pull_request`、main への `push` | `contents: read` | なし | `path: product`、`persist-credentials: false` |
 | `gate-check` | `root`（既定 `.`） | `pull_request`、main への `push` | `contents: read` | なし | `fetch-depth: 0`、`persist-credentials: false` |
 | `stage-issues` | `github-token`（必須） | `pull_request`、main への `push` | `contents: read`、`issues: read` | `github.event_name == 'pull_request' && startsWith(github.head_ref, 'stage-')` | 要らない |
 | `pr-body` | `github-token`（必須）、`root`（既定 `.`） | `pull_request`（`opened`、`edited`、`reopened`、`synchronize`） | `contents: read`、`issues: read` | `startsWith(github.head_ref, 'issue-')` | `persist-credentials: false` |
