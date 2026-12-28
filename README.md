@@ -453,7 +453,7 @@ jobs:
 
 - 手順の詳細と確かめ方は、core の [core の保守](https://github.com/k3-ccsdd-ecosystem/core/blob/main/docs/how-to/maintain.md) の「CI の部品の更新」にある
 - 部品が新しい gate-checker か配布スクリプトの動き（オプションなど）を使うときは、先に core を変えて雛形へ配ってから、2 を行う
-- 外部の action は、タグを `gh api repos/<owner>/<repo>/git/ref/tags/<タグ>` で 40 桁の SHA に引いて固定し、タグを行末のコメントに書く。このリポジトリに外部の action の版を自動で更新する仕組みは無い
+- 外部の action は、タグを `gh api repos/<owner>/<repo>/git/ref/tags/<タグ>` で 40 桁の SHA に引いて固定し、タグを行末のコメントに書く。このリポジトリに外部の action の版を自動で更新する仕組みは無い。外部の action と、部品の既定のツールの新しい版と脆弱性の公表は、core の外の版と脆弱性の見張り（core の機能仕様書の F5-8）が、core の Issue（ラベル `検知`）で知らせる。版は、この手順で上げる
 - `k6-run` の k6 の版を上げるときは、`k6-version` と `k6-sha256` の既定を一緒に変える。`k6-sha256` は、リリースの `k6-v<版>-checksums.txt` で `k6-v<版>-linux-amd64.tar.gz` を確かめてから、その中の `k6` の SHA-256 を取る。自己試験（6）の合格を確かめる
 - `trivy-scan` の Trivy の版を上げるときは、`trivy-version` と `trivy-sha256` の既定と、自己試験の判定（`test/trivy-scan/assert.sh` の版）を一緒に変える
   1. Trivy の [Security Advisories](https://github.com/aquasecurity/trivy/security/advisories) とリリースの一覧を読み、事故の影響を受けた版でなく、リリースが immutable（`gh api repos/aquasecurity/trivy/releases/tags/v<版> --jq .immutable` が `true`）の版を選ぶ
@@ -468,8 +468,9 @@ jobs:
 | 部品 | 役割 | 今の扱い |
 |---|---|---|
 | CI 上の AI レビュー | PR の成果物とコードを CI の中で AI がレビューする（F3-3） | レビューは製品リポジトリの Claude Code の subagent が行う |
-| 更新 bot | skills-vendored の上流の skill の更新を見つけて PR にする | 人が skills-vendored で更新を確かめる（F5-5） |
-| 依存監査 | 依存ライブラリの既知の脆弱性を、fe・be の開発中に検査する | 稼働中の版（infra の入力記録の固定先）の fe・be の lock ファイルだけを、infra の `security-scan` の job で `trivy-scan` が検査する（段階 11）。fe・be の雛形の CI には足さない（雛形の依存の新しい指摘が全製品の PR を止め、製品では直せないため。core の L358） |
+
+- 外の新しい版と脆弱性の公表（skills-vendored の上流の skill の更新、エコシステムのリポジトリの依存の脆弱性を含む）を見つけて知らせることは、部品にせず、core の外の版と脆弱性の見張り（core の機能仕様書の F5-8。core の L442）が、core の Issue で知らせる
+- 段階 11 の fe・be の lock ファイルの検査は、稼働中の版（infra の入力記録の固定先）だけを、infra の `security-scan` の job で `trivy-scan` が行う（3 の「段階 11 の脆弱性スキャンの部品」）。fe・be の雛形の CI には、依存の検査を足さない（理由は core の L358）
 
 ## 6. このリポジトリの CI
 
