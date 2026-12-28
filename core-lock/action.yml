@@ -5,7 +5,7 @@ description: 製品リポジトリの配布物（.ccsdd/ と .claude/）が core
 # 製品のリポジトリの checkout（path: product、persist-credentials: false）。core は作業ディレクトリの core に取り出す
 inputs:
   type:
-    description: 雛形の種類（fe / be）。指定すると照合に --type を渡し、core.lock の type との一致も確かめる。spec は省略する
+    description: 雛形の種類（fe / be / infra / app）。指定すると照合に --type を渡し、core.lock の type との一致も確かめる。spec は省略する
     required: false
     default: ""
   root:
