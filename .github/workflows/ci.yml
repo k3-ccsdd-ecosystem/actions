@@ -125,8 +125,24 @@ jobs:
           ref: ${{ steps.integration.outputs.ref }}
           fe-url: http://127.0.0.1:8080
           be-url: http://127.0.0.1:8080/be
+      # 失敗しても次の step で結果の行と outcome を確かめる（ほかの試験の判定も出す）
+      - name: ブラウザ（k6/browser）で画面を開く負荷試験
+        id: browser
+        continue-on-error: true
+        uses: ./k6-run
+        with:
+          mode: run
+          test: load
+          scenario: TST-4
+          root: test/k6-run/ok
+          ref: ${{ steps.integration.outputs.ref }}
+          fe-url: http://127.0.0.1:8080
+          be-url: http://127.0.0.1:8080/be
       - name: 結果の行を確かめる
         env:
+          BROWSER: ${{ steps.browser.outputs.result-line }}
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+          BROWSER_REQUESTS: ${{ steps.browser.outputs.requests }}
           INTEGRATION: ${{ steps.integration.outputs.result-line }}
           FAILING: ${{ steps.failing.outputs.result-line }}
           FAILING_OUTCOME: ${{ steps.failing.outcome }}

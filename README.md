@@ -87,6 +87,7 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 - 認証情報のある job（`id-token: write`、AWS の認証、secret、environment のどれかを持つ job）で動く部品は、製品のコードとその依存（npm パッケージの install スクリプトを含む）を実行しない。実行するのは、40 桁の SHA で固定した action、Terraform（provider は `.terraform.lock.hcl` の hash で固定）、AWS CLI、curl、jq だけ
 - 製品の fe と be のビルド（`npm ci`、`npm run build`）は `build-node` だけが行い、`build-node` を呼ぶ job は `permissions: contents: read` だけにして、environment、`id-token: write`、AWS の認証、secret を持たせない。配布物は artifact でデプロイの job へ渡す
 - 段階 10 の試験のスクリプト（製品の k6 の JavaScript）は `k6-run` だけが動かす（`k6 inspect` も初期化のコードを実行する）。`k6-run` を呼ぶ job（`check`、`run`）は `build-node` と同じく `permissions: contents: read` だけにする。`newrelic-nrql` は curl と jq だけを使い、製品のスクリプトを動かさない
+- ブラウザのシナリオ（`k6/browser` で画面を開くスクリプト）では、`run` の job のブラウザが、FE の画面と、その画面が読むスクリプト（ブラウザエージェントなど）を実行する。ブラウザは runner のイメージの Google Chrome（`/opt/google/chrome/chrome`）で、サンドボックスを外さない（`no-sandbox` を渡さない）。Chrome のバイナリは、k6 と違い、`k6-run` が SHA-256 を確かめない（runner のイメージが入れたものを使う）
 - 段階 11 の脆弱性スキャンの Trivy は `trivy-scan` だけが動かす。`trivy-scan` を呼ぶ job（`security-scan`）も `permissions: contents: read` だけにし、認証情報のある job で呼ばない。Trivy は外部の第三者のバイナリで、実行のたびに脆弱性の DB と検査の規則の束を取得するため（2026-03 の供給網の事故では、Trivy の action が runner の認証情報を盗んだ。「段階 11 の脆弱性スキャンの部品」）
 - 理由: `id-token: write` の job では、run の step から OIDC のトークンを取り直してロールを引き受けられるため、環境変数を消すだけでは依存のスクリプトから認証情報を守れない
 - `terraform-plan` は PR のブランチの Terraform のコードを plan 用のロールで動かす。呼び出し側の `if` で、同じリポジトリのブランチからの PR に限る
@@ -156,7 +157,7 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 
 ### 段階 10 の試験の部品
 
-`k6-run` と `newrelic-nrql` の取り決め（モード、読む文書、結果の行）と、template-infra の `system-test.yml` からの呼び方を示す。設計は core の段階 10 の決定（`docs/explanation/decisions-local.md` の L346〜L349）にある。
+`k6-run` と `newrelic-nrql` の取り決め（モード、読む文書、結果の行）と、template-infra の `system-test.yml` からの呼び方を示す。設計は core の段階 10 の決定（`docs/explanation/decisions-local.md` の L346〜L349。ブラウザのシナリオは L504）にある。
 
 #### `k6-run` のモードと読むファイル
 
@@ -169,6 +170,8 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 - 読むファイル: `test: integration` は `integration.js`、`test: load` は `load/<scenario>.js` と `load.md`、`run` では加えて `inputs.md`（10-1 の入力記録）
 - `run` の検査は、試験と同じ `fe-url`・`be-url`・`run-id` を渡して行う（スクリプトが環境変数で options を変えても、実行する options を検査する）
 - `run` で結果が `pass` でなくても、出力（`start-ms`、`end-ms`、`requests` など）は残る。負荷試験の合否は SLI の実測で決めるため、`sli` の job は `run` の失敗でも動かす（「system-test.yml からの呼び方」）
+- ブラウザのシナリオ: `run` は、`k6 inspect --execution-requirements` の scenario の options に `browser.type` があれば、`K6_BROWSER_EXECUTABLE_PATH=/opt/google/chrome/chrome` を k6 に渡す（k6 が PATH から先に選ぶ `/usr/bin/chromium` は Chromium の snapshot で、runner ではサンドボックスを作れずに落ちる。「実装で確かめたこと」）。`/opt/google/chrome/chrome` が無ければ、警告を出して、k6 が PATH から探したブラウザで試験する。ブラウザのシナリオでないときは、ブラウザの環境変数を渡さない
+- ブラウザのシナリオの結果が `pass` でなければ、`run` は同じブラウザを `--headless --dump-dom about:blank` で起動し（30 秒で打ち切る）、stderr の末尾 40 行と終了コードをログに出す。k6 は、ブラウザが起動の途中で終わると stderr の `:ERROR:` の最初の行だけを返すため。行頭の `::` と `##[` は崩して出す
 
 #### `k6-run` の検査
 
@@ -188,6 +191,7 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 | `inspect` | `k6 inspect` が失敗した |
 
 - `checks` は、`load` では scenario の ID のしきい値を、`integration` では 1 つ以上を求める。シナリオの数と executor は、`k6 inspect --execution-requirements` が省略形（`vus`・`iterations`）から作る `scenarios` で読む
+- ブラウザのシナリオも同じ検査を受ける（`k6/browser` は組み込みのモジュール）。ブラウザの要求は `http_reqs` に入らないため、`http_reqs` のしきい値は `k6/http` の要求にだけ効く。ブラウザで画面を開く回数は、検査しない
 - 静的な違反（`import`、`handleSummary`）があれば `k6 inspect` を動かさない。URL のモジュールは `k6 inspect` でも取得されて実行されるため
 - 違反は、`::error::[<コード>] <説明>` の行と出力 `violations`（`[{"code", "message"}]`）に出る
 - `load.md` は、見出し（`#` の数と番号の接頭辞は問わない）が「上限」「シナリオ」「リソース使用量」の節の最初の表を、列の名前で読む。セル全体がインラインコードなら中身を読み、セルの `\|` は `|` と読む
@@ -216,7 +220,7 @@ ccsdd-result {"part":"k6-run","test":"integration","scenario":null,"result":"fai
 - `result`: `pass` は k6 の終了コードが 0 で全シナリオが合格。`error` は k6 の要約が無い（試験を始める前に止まった）。終了コード 99 はしきい値の不合格（`abortOnFail` での打ち切りを含む）
 - `startMs`・`endMs` は、k6 の初期化と `setup`・`teardown` を含む
 - `scenarios[].result`: `checks{tst:<ID>}` の `rate==1` が合格し、check が 1 つ以上あれば `pass`。シナリオは、検査で読んだ `checks{tst:<ID>}` のしきい値の ID
-- `scenarios[]` の計測値: タグ `tst` が `<ID>` の要求の `http_reqs`（`requests`）、`http_req_failed` の割合（`failedRate`）、`http_req_duration` の 95 パーセンタイルと最大（ミリ秒。k6 の Trend と同じ線形補間）。`failedChecks` は、タグ `tst` が `<ID>` の check のうち不合格のものの名前
+- `scenarios[]` の計測値: タグ `tst` が `<ID>` の `k6/http` の要求の `http_reqs`（`requests`。ブラウザの要求は入らない）、`http_req_failed` の割合（`failedRate`）、`http_req_duration` の 95 パーセンタイルと最大（ミリ秒。k6 の Trend と同じ線形補間）。`failedChecks` は、タグ `tst` が `<ID>` の check のうち不合格のものの名前
 - 出力 `requests` は、`load` では scenario の `requests`（`newrelic-nrql` の `requests` に渡す）、`integration` では全シナリオの和
 
 #### `newrelic-nrql`
@@ -330,6 +334,13 @@ jobs:
 - `k6 inspect --execution-requirements` の出力: 省略形から作った `scenarios` と `thresholds` を含む options の JSON に、`totalDuration`（Go の時間の文字列。例 `5s`、`1m20s`）と `maxVUs` を足したもの。しきい値の式は、`abortOnFail` が無ければ文字列、あれば `{"threshold", "abortOnFail", "delayAbortEval"}`。根拠: k6 v2.4.0 の `internal/cmd/inspect.go` と `metrics/thresholds.go`
 - `totalDuration` は `gracefulStop` を含む。根拠: 自己試験（duration `2s`・gracefulStop `3s` で `5s`、duration `50s` と既定の gracefulStop `30s` で時間の上限 1 分を超える）
 - `setup-k6-action` は取得した k6 を検証しない（v1.3.0 の `src/k6.ts` は GitHub のリリースの tar.gz を取得して展開するだけで、チェックサムも署名も確かめない。k6 のリリースは immutable でない）。そのため `k6-run` が、バイナリの SHA-256 を `k6-sha256` と比べる。`k6-sha256` の既定は、リリースの `k6-v2.4.0-checksums.txt` と GitHub の digest で tar.gz を確かめた後に、中の `k6` から取った値
+- ブラウザ（ubuntu-26.04 の runner。自己試験の実行 [52917773370](https://github.com/k3-ccsdd-ecosystem/actions/actions/runs/52917773370)）
+  - k6 はブラウザを `headless_shell`、`chromium`、`chromium-browser`、`google-chrome`、… の順に PATH から探し、`K6_BROWSER_EXECUTABLE_PATH` があればそれを使う。根拠: k6 v2.4.0 の `internal/js/modules/k6/browser/chromium/browser_type.go`
+  - k6 は `K6_BROWSER_*` を、k6 のプロセスの環境変数から読む（`--include-system-env-vars=false` は `__ENV` にだけ効く）。`k6-run` は `env -i` で動かすため、渡す値を `run_k6` に書く。根拠: k6 v2.4.0 の `cmd/state/state.go`、`internal/cmd/test_load.go`
+  - runner の `/usr/bin/chromium` は Chromium の snapshot（`/usr/local/share/chromium/chrome-linux/chrome`）で、`--headless` の起動が `No usable sandbox!` で終わる（終了コード 134）。`kernel.apparmor_restrict_unprivileged_userns` が `1` で、カーネルのログに `profile="unprivileged_userns"` の `DENIED` が出る。`/opt/google/chrome/chrome` は、`/etc/apparmor.d/chrome` があり、サンドボックスを保ったまま起動する（終了コード 0）
+  - k6 は、ブラウザが起動の途中で終わると、stderr の `:ERROR:` を含む最初の行だけを返す（`FATAL` の行を返さない）。根拠: k6 v2.4.0 の `internal/js/modules/k6/browser/common/browser_process.go`
+  - ブラウザの要求は `http_reqs` に入らず、タグ `tst` も付かない。見本（3 反復）の `--out json` の点は、`browser_http_req_duration` と `browser_http_req_failed` が 9 件ずつ（`tst` なし）、`http_reqs` が 3 件（目印の要求。`tst` あり）
+  - `grafana/setup-k6-action` の入力 `browser: true` は、`K6_BROWSER_ARGS=no-sandbox` を job の環境変数に出す（v1.3.0 の `src/index.ts`）。`k6-run` は `browser` を渡さない
 - 拡張の自動取得: k6 v2 は `k6/x/` の import で拡張入りのバイナリを取得しうる（auto extension resolution。既定で有効）。`k6-run` は `k6/x/` の import を違反にし、`K6_AUTO_EXTENSION_RESOLUTION=false` で動かす。根拠: k6 v2.0.0 の release notes、`cmd/state/state.go`
 - NerdGraph の `results` の形: `count(*)` が `[{"count": <数>}]` になることは公式ドキュメント（[NerdGraph NRQL tutorial](https://docs.newrelic.com/docs/apis/nerdgraph/examples/nerdgraph-nrql-tutorial/)）の例で確かめた。GraphQL の変数の型 `Nrql!` は公式ドキュメントに例が無く、New Relic のリポジトリ（`newrelic/logging-integrations-test-lib` の `src/nrdb.js`）の使い方で確かめた
 - 未確認: `percentile` などほかの関数の `results` の形（自己試験の見本は想定の形）と、New Relic の実際の応答。自己試験は保存した見本だけを使い、New Relic には要求を送っていない。形が違えば、`sli` の job が `error`（結果が 1 つの数値でない）で止まる
@@ -488,7 +499,7 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 | job | 確かめること |
 |---|---|
 | `self-test-k6-check (<見本>)` | `k6-run` の検査のモードが、合格する見本を通し、決まりと上限に反する見本を期待するコードで止める |
-| `self-test-k6-run` | `k6-run` の実行のモードを、job の中で起動した localhost の HTTP サーバに対して動かし、結果の行を読む |
+| `self-test-k6-run` | `k6-run` の実行のモードを、job の中で起動した localhost の HTTP サーバに対して動かし、結果の行を読む。ブラウザのシナリオの見本（`k6/browser` で画面を開く）が、runner の Google Chrome で起動して合格する |
 | `self-test-newrelic-nrql` | `newrelic-nrql` の、応答の JSON からの値の取り出しと合格の条件の比較 |
 | `self-test-terraform-plan` | `terraform-plan` の、plan の JSON からの変更の行の取り出し（リソースの変更あり・出力だけの変更・変更なし）と、出力 `changed`・`changed-environments`。環境は `terraform_data` とローカルの state の見本で、backend も AWS の provider も使わない |
 | `self-test-trivy-scan` | `trivy-scan` の、指摘の出る見本・出ない見本・除外で消える見本・期限の切れた除外・形の違う除外・`gates/gate-11.md` の有無と `fail-on-findings` での失敗の切り替え・開発の依存・入力記録の無い見本。fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（`git-base-url: file://…`） |
