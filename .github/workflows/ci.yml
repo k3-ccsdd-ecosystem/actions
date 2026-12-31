@@ -156,6 +156,72 @@ jobs:
           NRQL_RESOURCES: ${{ steps.load.outputs.nrql-resources }}
         run: bash test/k6-run/assert-run.sh
 
+  # 一時の job（マージの前に消す）: runner でブラウザが起動しない原因を見分ける。どの step も失敗で止まらず、終了コードをログに出す。
+  # 出力は runner のイメージのもの。行頭の :: と ##[ を崩してから出す
+  diag-browser:
+    name: diag-browser
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: user namespace の制限の sysctl
+        run: |
+          set -o pipefail
+          rc=0
+          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.apparmor_restrict_unprivileged_unconfined 2>&1 \
+            | sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/^([[:space:]]*)##\[/\1# #[/' || rc=$?
+          echo "終了コード: $rc"
+      - name: ブラウザの実行ファイル、サンドボックス、AppArmor の profile
+        run: |
+          set -o pipefail
+          n() { sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/^([[:space:]]*)##\[/\1# #[/'; }
+          for p in /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome /opt/google/chrome/chrome \
+            /opt/google/chrome/chrome-sandbox /usr/local/share/chromium/chrome-linux/chrome /usr/local/share/chromium/chrome-linux/chrome_sandbox; do
+            rc=0
+            ls -l "$p" 2>&1 | n || rc=$?
+            echo "  readlink -f: $(readlink -f "$p" 2>&1 | n)、終了コード: $rc"
+          done
+          for b in chromium google-chrome; do
+            rc=0
+            timeout 30 "$b" --version 2>&1 | n || rc=$?
+            echo "$b --version の終了コード: $rc"
+          done
+          echo "/etc/apparmor.d/ の chrome に当たる profile:"
+          rc=0
+          ls -l /etc/apparmor.d/ 2>&1 | grep -i -E 'chrom' | n || rc=$?
+          echo "終了コード: $rc"
+          echo "/etc/apparmor.d/ で chrome のパスを含むファイル:"
+          rc=0
+          grep -l -E '/opt/google/chrome|chromium' /etc/apparmor.d/* 2>&1 | n || rc=$?
+          echo "終了コード: $rc"
+      - name: ヘッドレスで about:blank を開く（stderr を全部出す）
+        run: |
+          set -o pipefail
+          n() { sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/^([[:space:]]*)##\[/\1# #[/'; }
+          probe() {
+            local label="$1" rc=0
+            shift
+            echo "===== $label: $*"
+            env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=$RUNNER_TEMP" timeout 30 "$@" --dump-dom about:blank \
+              > "$RUNNER_TEMP/probe.out" 2> "$RUNNER_TEMP/probe.err" || rc=$?
+            echo "--- stdout（先頭 5 行）"
+            head -n 5 "$RUNNER_TEMP/probe.out" | n
+            echo "--- stderr"
+            n < "$RUNNER_TEMP/probe.err"
+            echo "===== $label の終了コード: $rc"
+          }
+          probe chromium chromium --headless
+          probe google-chrome google-chrome --headless
+          probe chrome /opt/google/chrome/chrome --headless
+          probe "chromium（no-sandbox）" chromium --headless --no-sandbox
+      - name: AppArmor の DENIED の行（カーネルのログの末尾 20 行）
+        run: |
+          set -o pipefail
+          rc=0
+          sudo journalctl -k --no-pager 2>&1 | grep -i apparmor | grep -i denied | tail -n 20 \
+            | sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/^([[:space:]]*)##\[/\1# #[/' || rc=$?
+          echo "終了コード: $rc"
+
   # newrelic-nrql の、応答の JSON から値を取り出して合格の条件と比べる部分を、保存した見本の JSON で確かめる（ネットワークに出ない）
   self-test-newrelic-nrql:
     name: self-test-newrelic-nrql
