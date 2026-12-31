@@ -1,11 +1,13 @@
 name: terraform-plan
-description: infra の環境ごとに terraform plan を実行し、要約（追加・変更・削除の件数とリソースのアドレス、変更のある出力の名前）を実行の要約（Summary）と PR のコメントに出す。値は出さない。envs/ の下に環境が無ければ何もせずに合格する
+description: infra の環境ごとに terraform plan を実行し、要約（追加・変更・削除・置き換えの件数とリソースのアドレス、置き換えの理由の属性の名前、変更のある出力の名前）を実行の要約（Summary）と PR のコメントに出す。Terraform の出力と値は実行のログに出さない。envs/ の下に環境が無ければ何もせずに合格する
 
 # 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定） だけ。Terraform のコードは infra リポジトリの同じリポジトリのブランチのもの（呼び出し側の if でフォークを除く）
 # 呼び出し側の job が持つもの: job の名前（ci.yml では plan。必須のステータスチェックの名前）、トリガー、job の if（同じリポジトリのブランチからの PR だけ）、
 # permissions（contents: read、id-token: write、PR にコメントするなら pull-requests: write）、製品のリポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で plan 用のロールを引き受ける）。この部品は認証をしない
-# plan の全文は実行のログに出る。PR と Summary には要約だけを出す。plan のファイルと JSON は実行の一時ディレクトリに置き、最後に消す
+# Terraform（init と plan）の出力は実行のログに出さず、実行の一時ディレクトリのファイルに置く（core の L510。terraform-log.sh）。
+# ログには、件数と、診断の重さ・要約（伏せたもの）・アドレス・ファイル名と行だけを出す。PR と Summary には要約だけを出す。
+# 出力のファイル、plan のファイルと JSON は、artifact に上げず、最後に消す
 inputs:
   root:
     description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
@@ -101,37 +103,46 @@ runs:
         for e in $ENVIRONMENTS; do
           dir="envs/$e"
           planfile="$RUNNER_TEMP/plan-$e.tfplan"
-          echo "::group::$dir の init と plan"
+          initlog="$RUNNER_TEMP/plan-$e-init.log"
+          planlog="$RUNNER_TEMP/plan-$e.log"
+          echo "::group::$dir の init と plan（Terraform の出力はログに出さない）"
           ok=true
-          terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" || ok=false
+          bash "$ACTION_DIR/terraform-log.sh" init "$initlog" -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" || ok=false
           if $ok; then
             # state のロックが取れなければ 5 分まで待つ（core の L407。-lock=false は使わない）
-            terraform -chdir="$dir" plan -input=false -no-color -lock-timeout=5m -out="$planfile" || ok=false
+            bash "$ACTION_DIR/terraform-log.sh" json "$planlog" -chdir="$dir" plan -json -input=false -lock-timeout=5m -out="$planfile" || ok=false
           fi
+          rm -f "$initlog" "$planlog"
           echo "::endgroup::"
           printf '### `%s`\n\n' "$dir" >> "$summary"
           if ! $ok; then
-            echo "::error file=$dir::terraform init か plan が失敗した。全文は実行のログにある"
-            printf 'plan が失敗した。全文は実行のログにある。\n\n' >> "$summary"
+            echo "::error file=$dir::terraform init か plan が失敗した。診断の要約は実行のログの「$dir の init と plan」にある"
+            printf 'plan が失敗した。診断の要約は実行のログにある。\n\n' >> "$summary"
             errors=$((errors + 1))
             rm -f "$planfile"
             continue
           fi
-          # 値（before / after）は読まず、アドレス・出力の名前と操作だけを取り出す（terraform-plan.jq）
+          # 値（before / after）は読まず、アドレス・出力の名前・置き換えの理由の属性の名前と操作だけを取り出す（terraform-plan.jq）
           planjson="$RUNNER_TEMP/plan-$e.json"
-          terraform -chdir="$dir" show -json "$planfile" > "$planjson"
+          if ! terraform -chdir="$dir" show -json "$planfile" > "$planjson" 2> /dev/null; then
+            echo "::error file=$dir::terraform show -json が plan のファイルを読めなかった（出力はログに出さない）"
+            printf 'plan のファイルを読めなかった。\n\n' >> "$summary"
+            errors=$((errors + 1))
+            rm -f "$planfile" "$planjson"
+            continue
+          fi
           rm -f "$planfile"
           jq -r -L "$ACTION_DIR" 'include "terraform-plan"; resource_rows' "$planjson" > "$RUNNER_TEMP/plan-$e.tsv"
           jq -r -L "$ACTION_DIR" 'include "terraform-plan"; output_rows' "$planjson" > "$RUNNER_TEMP/plan-$e-outputs.tsv"
+          counts="$(jq -r -L "$ACTION_DIR" 'include "terraform-plan"; count_line' "$planjson")"
+          jq -r -L "$ACTION_DIR" 'include "terraform-plan"; resource_table_rows' "$planjson" > "$RUNNER_TEMP/plan-$e.md"
           rm -f "$planjson"
-          add=$(awk -F '\t' '$1 == "追加" || $1 == "置き換え"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
-          chg=$(awk -F '\t' '$1 == "変更"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
-          del=$(awk -F '\t' '$1 == "削除" || $1 == "置き換え"' "$RUNNER_TEMP/plan-$e.tsv" | wc -l)
-          printf '追加 %d、変更 %d、削除 %d（置き換えは追加と削除の両方に数える）\n\n' "$add" "$chg" "$del" >> "$summary"
+          echo "$dir: $counts"
+          printf '%s\n\n' "$counts" >> "$summary"
           if [ -s "$RUNNER_TEMP/plan-$e.tsv" ]; then
             changed=true
-            printf '| 操作 | アドレス |\n|---|---|\n' >> "$summary"
-            awk -F '\t' '{ printf "| %s | `%s` |\n", $1, $2 }' "$RUNNER_TEMP/plan-$e.tsv" >> "$summary"
+            printf '| 操作 | アドレス | 置き換えの理由 |\n|---|---|---|\n' >> "$summary"
+            cat "$RUNNER_TEMP/plan-$e.md" >> "$summary"
             printf '\n' >> "$summary"
           fi
           if [ -s "$RUNNER_TEMP/plan-$e-outputs.tsv" ]; then
@@ -144,9 +155,9 @@ runs:
           if [ -s "$RUNNER_TEMP/plan-$e.tsv" ] || [ -s "$RUNNER_TEMP/plan-$e-outputs.tsv" ]; then
             changed_envs+=("$e")
           fi
-          rm -f "$RUNNER_TEMP/plan-$e.tsv" "$RUNNER_TEMP/plan-$e-outputs.tsv"
+          rm -f "$RUNNER_TEMP/plan-$e.tsv" "$RUNNER_TEMP/plan-$e-outputs.tsv" "$RUNNER_TEMP/plan-$e.md"
         done
-        printf 'plan の全文: %s\n' "$RUN_URL" >> "$summary"
+        printf '実行（診断の要約はログ。Terraform の出力と値は出さない）: %s\n' "$RUN_URL" >> "$summary"
         cat "$summary" >> "$GITHUB_STEP_SUMMARY"
         echo "changed=$changed" >> "$GITHUB_OUTPUT"
         echo "changed-environments=$(jq -nc '$ARGS.positional' --args "${changed_envs[@]}")" >> "$GITHUB_OUTPUT"

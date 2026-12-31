@@ -25,7 +25,7 @@ CCSDD エコシステムの CI 部品（GitHub Actions の composite action）�
 | `pr-body` | 実装の PR の本文（Issue の ID の継承） | `pr-body` | F2-5 | fe、be、infra、app |
 | `close-issues` | 既定のブランチ以外へマージした PR の本文の closing keywords の Issue を閉じる | `close-issues` | F1-6 | fe、be、infra、app |
 | `terraform-check` | IaC の静的検査（整形、backend なしの初期化と検証、tflint） | `iac-check` | F9-6 | infra |
-| `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス）の Summary と PR への表示、変更のある環境の一覧 | `plan` | F9-6 | infra |
+| `terraform-plan` | 環境ごとの plan と、要約（件数とアドレス、置き換えの理由の属性の名前）の Summary と PR への表示、変更のある環境の一覧 | `plan` | F9-6 | infra |
 | `terraform-apply` | 1 つの環境の plan のファイルを作って apply する | `apply` | F9-7 | infra |
 | `terraform-output` | 1 つの環境の秘密でない IaC の出力（公開の URL）を読み、後の job へ渡す | `outputs` | F9-7 | infra |
 | `ssm-parameter-env` | SSM Parameter Store の SecureString を復号して読み、値を伏せて後の step の環境変数に入れる | `plan`、`apply` | F9-6、F9-7 | infra |
@@ -116,7 +116,13 @@ infra の部品は AWS の認証をしない。`id-token: write`、`environment`
 - `terraform-check` は、`modules/<モジュール>/` と `observability/<モジュール>/`（監視の SaaS のリソース。core の段階 9 の設計）と `controls/<モジュール>/`（段階 11 の対策と予算アラートのリソース。core の段階 11 の設計）を、整形の検査と、モジュールごとの tflint（同じ形）にかける。`observability/` と `controls/` は、無ければ検査しない
 - `ssm-parameter-env` は、AWS の認証の step の後に置き、SecureString（種類が違えばエラー）を `--with-decryption` で読み、値を `::add-mask::` で伏せてから `GITHUB_ENV` に `<env-name>=<値>` を書く。後の step（Terraform を動かす部品を含む）がその環境変数を読む。値は 1 行に限り（複数行と空はエラー）、ログに出さない。読めないときは、AWS CLI のエラー出力（ロールの ARN とアカウント ID を含む）を出さず、エラーのコードから名前の問題か権限の問題かを示す。ロールに要る権限は、パラメータの `ssm:GetParameter`（鍵が AWS 管理の鍵でなければ `kms:Decrypt` も）
 - `state-bucket` には、呼び出し側が secret（`TF_STATE_BUCKET`）を渡す。部品は init の `-backend-config=bucket=...` に渡し、ログでは伏せる
-- `terraform-plan` は plan の全文を実行のログに出し、Summary と PR のコメントには操作（追加・変更・削除・置き換え）とアドレス、変更のある出力の操作と名前だけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える
+- `terraform-plan` と `terraform-apply` は、Terraform（init、plan、apply）の出力を実行のログに出さない（core の L510）。出力は runner の一時ファイルに置き、artifact に上げずに消す。plan と apply は `-json`（machine-readable UI）で動かし、ログには次だけを出す。リソースの ID と属性の値は、伏せ字に頼らずに出さない
+  - 変更の件数（追加・変更・削除・置き換え）
+  - apply の進み具合: リソースのアドレスと操作（始めた、終えた、失敗した）
+  - 診断（エラーと警告）: 重さ、要約、アドレス、ファイル名と行。`detail` と `snippet`（式の値）は出さない。要約は、6 桁以上の数字の並びと、数字と大文字を両方含む 20 字以上の英数字の並び（`A-Za-z0-9+/=_-`）を `***` に置き換え、200 字で切る。行頭の `::` と、行の中の `##[` を崩し、改行と制御文字を空白にする
+  - init が失敗したときは、失敗したことと終了コード、`Error:` で始まる行（同じ伏せ方）だけ
+- `terraform-plan` の Summary と PR のコメントには、件数、操作（追加・変更・削除・置き換え）とアドレス、置き換えの行の理由（`replace_paths` の属性の名前をパスごとに `.` でつないだものと `action_reason`）、変更のある出力の操作と名前だけを出す。値は出さない。PR のコメントは、前の実行のコメントを書き換える。`terraform-apply` の Summary は、同じ件数と表を出す
+- `terraform-apply` は、部品 `terraform-plan` のファイル（`terraform-log.sh`、`terraform-plan.jq`）を、同じリポジトリの部品として使う
 - `terraform-plan` と `terraform-apply` の plan と apply は、state のロックが取れなければ 5 分まで待つ（`-lock-timeout=5m`。core の L407）。PR の plan もロックを取り、`-lock=false` は使わない。5 分待っても取れなければ失敗する。init（バックエンドの移行をしない）と output はロックを取らないため付けない
 - `terraform-plan` の出力の意味（core の L401）
 
@@ -494,14 +500,15 @@ PR ごとと main への push ごとに、job `check-actions` が `scripts/check
 | 部品のファイル | 部品が `"$ACTION_DIR/<ファイル>"` で呼ぶファイルが無い。シェルのスクリプトが `bash -n` を通らない。jq のモジュールが読み込めない |
 
 - 部品の動きは、原則として部品の版を上げる雛形の PR（4 の 2）で、雛形の CI が新しい部品で検査を実行して確かめる
-- `k6-run`、`newrelic-nrql`、`terraform-plan`、`trivy-scan` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない。例外は `terraform-plan` の Terraform のバイナリ（`hashicorp/setup-terraform`）の取得と、`trivy-scan` の、Trivy のバイナリ（GitHub のリリース）と、脆弱性の DB と検査の規則の束（OCI のレジストリ）の取得だけ
+- `k6-run`、`newrelic-nrql`、`terraform-plan`、`terraform-apply`、`trivy-scan` は、このリポジトリの自己試験でも確かめる。見本は `test/` にあり、部品として配られない。外部の宛先に要求を送らない。例外は `terraform-plan` と `terraform-apply` の Terraform のバイナリ（`hashicorp/setup-terraform`）の取得と、`trivy-scan` の、Trivy のバイナリ（GitHub のリリース）と、脆弱性の DB と検査の規則の束（OCI のレジストリ）の取得だけ
 
 | job | 確かめること |
 |---|---|
 | `self-test-k6-check (<見本>)` | `k6-run` の検査のモードが、合格する見本を通し、決まりと上限に反する見本を期待するコードで止める |
 | `self-test-k6-run` | `k6-run` の実行のモードを、job の中で起動した localhost の HTTP サーバに対して動かし、結果の行を読む。ブラウザのシナリオの見本（`k6/browser` で画面を開く）が、runner の Google Chrome で起動して合格する |
 | `self-test-newrelic-nrql` | `newrelic-nrql` の、応答の JSON からの値の取り出しと合格の条件の比較 |
-| `self-test-terraform-plan` | `terraform-plan` の、plan の JSON からの変更の行の取り出し（リソースの変更あり・出力だけの変更・変更なし）と、出力 `changed`・`changed-environments`。環境は `terraform_data` とローカルの state の見本で、backend も AWS の provider も使わない |
+| `self-test-terraform-plan` | `terraform-plan` の、plan の JSON からの変更の行と Summary の表の行（置き換えの理由の属性の名前）と件数の取り出し（リソースの変更あり・出力だけの変更・変更なし・置き換えの理由）と、出力 `changed`・`changed-environments`。`-json` の行の見本と、Terraform を動かした出力（成功する plan と失敗する plan）から作るログの行に、見本に入れた目印の値（ID、`detail`、`snippet` の式の値、出力の値、要約の中の数字と Base64 の並び）が無いことと、終了コード。環境は `terraform_data` とローカルの state の見本で、backend も AWS の provider も使わない |
+| `self-test-terraform-apply` | `terraform-apply` の、成功する apply と失敗する apply（apply の後に出力の式が失敗する）の outcome。Terraform を動かした出力から作るログの行に、目印の値（ID、出力の値、式の値）が無いことと、終了コード。環境は `terraform-plan` と同じ形の見本 |
 | `self-test-trivy-scan` | `trivy-scan` の、指摘の出る見本・出ない見本・除外で消える見本・期限の切れた除外・形の違う除外・`gates/gate-11.md` の有無と `fail-on-findings` での失敗の切り替え・開発の依存・入力記録の無い見本。fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（`git-base-url: file://…`） |
 
 - 自己試験の job は ruleset の必須のステータスチェックに入れていない（7）。必須にするときは `main.json` を直して適用し直す
