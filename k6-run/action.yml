@@ -5,6 +5,8 @@ description: 段階 10 の試験を k6 で行う。検査のモード（check）
 # 呼び出し側の job は permissions を contents: read だけにし、environment、id-token: write、AWS の認証、secret を持たせない（actions の README の「認証情報と第三者のコード」）
 # 呼び出し側の job が持つもの: 製品の infra リポジトリの checkout（persist-credentials: false）。試験のファイルは、ref か、リモートの stage-branch の先端か、取り出したコミットから読む
 # k6 は grafana/setup-k6-action（SHA で固定）で k6-version の版を入れ、バイナリの SHA-256 を k6-sha256 と比べてから使う（setup-k6-action は取得したバイナリを検証しない）。
+# ブラウザのシナリオ（scenario の options に browser.type がある k6/browser のスクリプト）は、run で、runner のイメージの Google Chrome（/opt/google/chrome/chrome）を
+# K6_BROWSER_EXECUTABLE_PATH で k6 に渡して動かす。サンドボックスは外さない。Chrome のバイナリは runner のイメージのもので、SHA-256 を確かめない
 # k6 は AGPL-3.0。この部品は k6 を同梱も改変もせず、runner が実行のたびに取得して使うだけ
 inputs:
   mode:
@@ -106,7 +108,7 @@ outputs:
     description: mode が run のとき、k6 の実行の終了の時刻（ミリ秒の Unix 時刻）
     value: ${{ steps.run.outputs.end-ms }}
   requests:
-    description: mode が run のとき、k6 がタグ tst を付けて送った要求の数（load は scenario の分、integration は全シナリオの合計）
+    description: mode が run のとき、k6 がタグ tst を付けて送った k6/http の要求の数（load は scenario の分、integration は全シナリオの合計。ブラウザの要求は入らない）
     value: ${{ steps.run.outputs.requests }}
   fe-commit:
     description: mode が run のとき、inputs.md の fe のコミット（40 桁）

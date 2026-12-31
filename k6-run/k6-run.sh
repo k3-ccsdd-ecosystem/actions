@@ -66,15 +66,6 @@ is_browser_scenario() {
   jq -e '[(.scenarios // {})[] | .options.browser.type? // empty] | length > 0' "$1" > /dev/null 2>&1
 }
 
-# ブラウザのシナリオの、--out json の点の数を、指標とタグ tst の有無ごとに出す（ブラウザの要求が http_reqs に入るかを、ログで読めるようにする）
-browser_counts() {
-  [ -s "$1" ] || return 0
-  echo "ブラウザのシナリオの計測値の点の数（--out json。数、指標、タグ tst の有無）:"
-  gzip -dc "$1" | jq -r 'select(.type == "Point" and (.metric == "http_reqs" or (.metric | startswith("browser_http_req"))))
-    | "\(.metric) tst=\(if (.data.tags.tst // "") != "" then "あり" else "なし" end)"' | sort | uniq -c \
-    || echo "::warning::計測値の点を数えられなかった"
-}
-
 # ブラウザのシナリオが合格しなかったときに、k6 が使ったはずのブラウザを about:blank で直接起動し、stderr の末尾を出す。
 # k6 は、ブラウザが起動の途中で終わると stderr の :ERROR: を含む最初の行だけを返し、FATAL の行を出さないため。製品のページは開かない
 probe_browser() {
@@ -310,9 +301,8 @@ cmd_run() {
     body='{"failedThresholds":[],"scenarios":[]}'
     result=error
   fi
-  if [ "$browser" = true ]; then
-    browser_counts "$samples"
-    [ "$result" = pass ] || probe_browser
+  if [ "$browser" = true ] && [ "$result" != pass ]; then
+    probe_browser
   fi
   line="$(jq -c -n --argjson body "$body" --arg result "$result" --argjson exit "$rc" --arg test "$TEST" --arg scenario "$SCENARIO" \
     --arg ref "$SRC_REF" --arg runId "$RUN_ID_IN" --arg fe "$fe" --arg be "$be" --argjson start "$start" --argjson end "$end" --arg k6 "$K6_VERSION" \

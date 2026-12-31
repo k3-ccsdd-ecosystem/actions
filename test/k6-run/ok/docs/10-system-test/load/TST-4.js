@@ -1,6 +1,6 @@
 // 自己試験の見本: ブラウザ（k6/browser）で FE の画面を開く負荷試験。上限（同時数 5、時間 1 分、総リクエスト数 100）に収まる
 // 反復ごとに、ブラウザで FE の画面を開き、その後にタグ tst を付けた目印の HTTP 要求を 1 回送る。ブラウザの要求には tst を付けない
-// 自己試験は、結果の行の requests が反復の数（3）になることを確かめる。ブラウザの要求が http_reqs に入るかは、部品のログの点の数で読む
+// 自己試験は、結果の行の requests が反復の数（3）になることを確かめる（ブラウザの要求は http_reqs に入らず、タグ tst も付かない）
 import { browser } from 'k6/browser';
 import http from 'k6/http';
 import { check } from 'k6';
