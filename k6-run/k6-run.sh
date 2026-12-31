@@ -40,12 +40,60 @@ table_json() {
     | if length == 0 then [] else .[0] as $h | .[1:] | map(. as $r | reduce range(0; $h | length) as $i ({}; .[$h[$i]] = ($r[$i] // ""))) end'
 }
 
-# k6 を、K6_ の環境変数とシステムの環境変数を渡さずに動かす。スクリプトに渡すのは FE_URL、BE_URL、RUN_ID だけ
+# k6/browser のシナリオで使うブラウザ: runner のイメージの Google Chrome（deb）。
+# k6 が PATH から先に選ぶ /usr/bin/chromium は Chromium の snapshot で、Ubuntu の AppArmor の user namespace の制限でサンドボックスを作れないことがある
+CHROME=/opt/google/chrome/chrome
+# k6 に渡すブラウザの環境変数（cmd_run が、ブラウザのシナリオのときだけ入れる）と、使うブラウザの実行ファイル
+BROWSER_ENV=()
+BROWSER_EXE=""
+
+# k6 を、K6_ の環境変数とシステムの環境変数を渡さずに動かす。スクリプトに渡すのは FE_URL、BE_URL、RUN_ID だけ。
+# k6 のプロセスに渡す K6_ の環境変数は、ここに書いたものと BROWSER_ENV だけ
 run_k6() {
   local sub="$1"
   shift
-  env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=${RUNNER_TEMP:-/tmp}" K6_NO_USAGE_REPORT=true K6_AUTO_EXTENSION_RESOLUTION=false \
+  env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=${RUNNER_TEMP:-/tmp}" K6_NO_USAGE_REPORT=true K6_AUTO_EXTENSION_RESOLUTION=false "${BROWSER_ENV[@]}" \
     "$K6" "$sub" --include-system-env-vars=false -e "FE_URL=$FE_URL_IN" -e "BE_URL=$BE_URL_IN" -e "RUN_ID=$RUN_ID_IN" "$@"
+}
+
+# 外から来た文（ブラウザの stderr）をログに出す前に、行頭の :: と ##[ を崩し、runner がコマンドとして読まないようにする
+neutralize() {
+  sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/^([[:space:]]*)##\[/\1# #[/'
+}
+
+# k6 の検査（k6 inspect --execution-requirements）の出力で、scenario の options に browser の type があれば真
+is_browser_scenario() {
+  jq -e '[(.scenarios // {})[] | .options.browser.type? // empty] | length > 0' "$1" > /dev/null 2>&1
+}
+
+# ブラウザのシナリオの、--out json の点の数を、指標とタグ tst の有無ごとに出す（ブラウザの要求が http_reqs に入るかを、ログで読めるようにする）
+browser_counts() {
+  [ -s "$1" ] || return 0
+  echo "ブラウザのシナリオの計測値の点の数（--out json。数、指標、タグ tst の有無）:"
+  gzip -dc "$1" | jq -r 'select(.type == "Point" and (.metric == "http_reqs" or (.metric | startswith("browser_http_req"))))
+    | "\(.metric) tst=\(if (.data.tags.tst // "") != "" then "あり" else "なし" end)"' | sort | uniq -c \
+    || echo "::warning::計測値の点を数えられなかった"
+}
+
+# ブラウザのシナリオが合格しなかったときに、k6 が使ったはずのブラウザを about:blank で直接起動し、stderr の末尾を出す。
+# k6 は、ブラウザが起動の途中で終わると stderr の :ERROR: を含む最初の行だけを返し、FATAL の行を出さないため。製品のページは開かない
+probe_browser() {
+  local exe="$BROWSER_EXE" name rc=0
+  if [ -z "$exe" ]; then
+    for name in headless_shell chromium chromium-browser google-chrome google-chrome-stable; do
+      exe="$(command -v "$name" || true)"
+      [ -z "$exe" ] || break
+    done
+  fi
+  if [ -z "$exe" ]; then
+    echo "ブラウザの起動の確かめ: ブラウザの実行ファイルが見つからない"
+    return 0
+  fi
+  echo "ブラウザの起動の確かめ（$exe --headless --dump-dom about:blank の stderr の末尾 40 行。行頭の :: と ##[ は崩して出す）:"
+  env -i "PATH=$PATH" "HOME=$HOME" "TMPDIR=${RUNNER_TEMP:-/tmp}" timeout 30 "$exe" --headless --dump-dom about:blank \
+    > /dev/null 2> "$WORK/browser-probe.err" || rc=$?
+  tail -n 40 "$WORK/browser-probe.err" | neutralize
+  echo "ブラウザの起動の確かめの終了コード: $rc"
 }
 
 # setup-k6-action は取得したバイナリを検証しないため、PATH の k6 の SHA-256 を k6-sha256 と比べる
@@ -223,6 +271,19 @@ cmd_run() {
   [[ "$be" =~ ^[0-9a-f]{40}$ ]] || die "inputs.md の「固定する参照先」の $BE_INPUT_ID の行のコミット（40 桁）が読めない"
   echo "試験する版（inputs.md）: fe $fe、be $be"
 
+  # ブラウザのシナリオ（k6/browser）だけ、ブラウザの実行ファイルを k6 に渡す。無ければ止めずに、k6 が PATH から探したブラウザで試験する
+  local browser=false
+  if is_browser_scenario "$WORK/inspect.json"; then
+    browser=true
+    if [ -x "$CHROME" ]; then
+      BROWSER_EXE="$CHROME"
+      BROWSER_ENV=("K6_BROWSER_EXECUTABLE_PATH=$CHROME")
+      echo "ブラウザのシナリオ: k6 に $CHROME を使わせる"
+    else
+      echo "::warning::$CHROME が無い。k6 が PATH から探したブラウザで試験する"
+    fi
+  fi
+
   start="$(date +%s%3N)"
   rc=0
   run_k6 run --quiet --no-color --summary-export "$summary" --out "json=$samples" "$SCRIPT" || rc=$?
@@ -248,6 +309,10 @@ cmd_run() {
     echo "::error::k6 の要約（--summary-export）が無い。k6 が試験を始める前に止まった"
     body='{"failedThresholds":[],"scenarios":[]}'
     result=error
+  fi
+  if [ "$browser" = true ]; then
+    browser_counts "$samples"
+    [ "$result" = pass ] || probe_browser
   fi
   line="$(jq -c -n --argjson body "$body" --arg result "$result" --argjson exit "$rc" --arg test "$TEST" --arg scenario "$SCENARIO" \
     --arg ref "$SRC_REF" --arg runId "$RUN_ID_IN" --arg fe "$fe" --arg be "$be" --argjson start "$start" --argjson end "$end" --arg k6 "$K6_VERSION" \

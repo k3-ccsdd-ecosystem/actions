@@ -13,6 +13,7 @@
 | ID | 要件 | SLI | 操作 | 負荷 | 計測の NRQL | 件数の NRQL | 合格の条件 |
 |---|---|---|---|---|---|---|---|
 | TST-3 | NFR-1 | SLI-1 | API-1 | constant-arrival-rate、5 回/秒、2 秒、2 VU | `SELECT percentile(duration, 95) FROM Transaction WHERE appName = 'sample-be'` | `SELECT count(*) FROM Transaction WHERE appName = 'sample-be'` | `<= 0.5` |
+| TST-4 | NFR-2 | SLI-2 | API-1 | shared-iterations、3 反復、1 VU、maxDuration 40 秒 + gracefulStop 5 秒。ブラウザ（chromium）で FE の画面を開く | `SELECT max(duration) FROM PageView WHERE appName = 'sample-fe'` | `SELECT count(*) FROM PageView WHERE appName = 'sample-fe'` | `<= 3` |
 
 ## リソース使用量
 

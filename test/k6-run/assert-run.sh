@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # k6-run の実行のモードの自己試験の判定（.github/workflows/ci.yml の self-test-k6-run から呼ぶ）
-# 環境変数: INTEGRATION、FAILING、FAILING_OUTCOME、LOAD（各実行の出力 result-line）、LOAD_REQUESTS、LOAD_START、LOAD_END、
-#   NRQL_QUERY、NRQL_COUNT_QUERY、NRQL_CONDITION、NRQL_RESOURCES
+# 環境変数: INTEGRATION、FAILING、FAILING_OUTCOME、LOAD、BROWSER（各実行の出力 result-line）、LOAD_REQUESTS、LOAD_START、LOAD_END、
+#   NRQL_QUERY、NRQL_COUNT_QUERY、NRQL_CONDITION、NRQL_RESOURCES、BROWSER_OUTCOME、BROWSER_REQUESTS
 set -euo pipefail
 
 FE=1111111111111111111111111111111111111111
@@ -40,4 +40,13 @@ expect 負荷試験 "$LOAD" '.scenarios[0] | .requests >= 5 and .requests <= 100
 [ "$NRQL_CONDITION" = "<=0.5" ] || { echo "::error::出力 nrql-condition が違う: $NRQL_CONDITION"; exit 1; }
 jq -e '. == [{"name": "BE の CPU", "query": "SELECT average(cpuPercent) FROM SystemSample WHERE hostname = '"'"'sample-host'"'"'"}]' <<< "$NRQL_RESOURCES" > /dev/null \
   || { echo "::error::出力 nrql-resources が違う: $NRQL_RESOURCES"; exit 1; }
+
+# ブラウザの負荷試験（TST-4。3 反復で、反復ごとに画面を開いて目印の要求を 1 回送る）
+echo "ブラウザの負荷試験: outcome ${BROWSER_OUTCOME:-—}、requests ${BROWSER_REQUESTS:-—}"
+[ -n "$BROWSER" ] || { echo "::error::ブラウザの負荷試験: 結果の行が無い（k6 を実行する前に止まった）"; exit 1; }
+expect ブラウザの負荷試験 "$BROWSER" "$common"
+expect ブラウザの負荷試験 "$BROWSER" '.test == "load" and .scenario == "TST-4" and .result == "pass" and .exitCode == 0 and ([.scenarios[].tst] == ["TST-4"])'
+expect ブラウザの負荷試験 "$BROWSER" '.scenarios[0] | .checks.fails == 0 and .checks.passes > 0 and .requests == 3'
+[ "$BROWSER_OUTCOME" = success ] || { echo "::error::ブラウザの負荷試験の k6-run が失敗した"; exit 1; }
+[ "$BROWSER_REQUESTS" = 3 ] || { echo "::error::ブラウザの負荷試験の出力 requests が 3 でない: $BROWSER_REQUESTS"; exit 1; }
 echo "k6-run の実行のモード: 期待どおり"
