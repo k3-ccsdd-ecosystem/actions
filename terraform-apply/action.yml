@@ -1,11 +1,13 @@
 name: terraform-apply
-description: infra の 1 つの環境で plan を作り、その plan のファイルを apply する。適用した操作の要約（件数とアドレス）を実行の要約（Summary）に出す
+description: infra の 1 つの環境で plan を作り、その plan のファイルを apply する。適用した操作の要約（件数とアドレス、置き換えの理由の属性の名前）を実行の要約（Summary）に出す。Terraform の出力と値は実行のログに出さない
 
 # 決まり: 認証情報のある job で動く部品は、製品のコードとその依存を実行しない（actions の README の「認証情報と第三者のコード」）。この部品が実行するのは Terraform（provider は .terraform.lock.hcl の hash で固定）、AWS CLI だけ
 # 呼び出し側の job が持つもの: job の名前 apply、トリガー（main への push と手動）、environment（承認者の承認で止まる。デプロイできるブランチは main）、
 # permissions（contents: read、id-token: write）、製品のリポジトリの checkout（persist-credentials: false）、
 # AWS の認証（aws-actions/configure-aws-credentials で apply 用のロールを引き受ける）。この部品は認証をしない
 # 承認の前に見る plan は、同じ実行の前の job（terraform-plan）が出す
+# Terraform（init、plan、apply）の出力は実行のログに出さず、実行の一時ディレクトリのファイルに置く（core の L510）。部品 terraform-plan の
+# terraform-log.sh と terraform-plan.jq を使い、ログには件数、apply の進み具合（アドレスと操作）、診断の重さ・要約（伏せたもの）・アドレス・ファイル名と行だけを出す
 inputs:
   root:
     description: 製品のリポジトリの取り出し先（作業ディレクトリからの相対パス）
@@ -48,24 +50,34 @@ runs:
       shell: bash
       working-directory: ${{ inputs.root }}
       env:
+        ACTION_DIR: ${{ github.action_path }}
         ENVIRONMENT: ${{ inputs.environment }}
         STATE_BUCKET: ${{ inputs.state-bucket }}
       run: |
         echo "::add-mask::$STATE_BUCKET"
+        # 部品 terraform-plan のファイル（同じリポジトリの部品）
+        plan_dir="$(dirname "$ACTION_DIR/../terraform-plan/terraform-log.sh")"
         dir="envs/$ENVIRONMENT"
         planfile="$RUNNER_TEMP/apply-$ENVIRONMENT.tfplan"
-        trap 'rm -f "$planfile"' EXIT
-        terraform -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET"
+        planjson="$RUNNER_TEMP/apply-$ENVIRONMENT.json"
+        logs=("$RUNNER_TEMP/apply-$ENVIRONMENT-init.log" "$RUNNER_TEMP/apply-$ENVIRONMENT-plan.log" "$RUNNER_TEMP/apply-$ENVIRONMENT-apply.log")
+        trap 'rm -f "$planfile" "$planjson" "${logs[@]}"' EXIT
+        echo "$dir の init（Terraform の出力はログに出さない）"
+        bash "$plan_dir/terraform-log.sh" init "${logs[0]}" -chdir="$dir" init -input=false -no-color -backend-config="bucket=$STATE_BUCKET"
         # state のロックが取れなければ 5 分まで待つ（core の L407。-lock=false は使わない）
-        terraform -chdir="$dir" plan -input=false -no-color -lock-timeout=5m -out="$planfile"
+        echo "$dir の plan"
+        bash "$plan_dir/terraform-log.sh" json "${logs[1]}" -chdir="$dir" plan -json -input=false -lock-timeout=5m -out="$planfile"
+        if ! terraform -chdir="$dir" show -json "$planfile" > "$planjson" 2> /dev/null; then
+          echo "::error file=$dir::terraform show -json が plan のファイルを読めなかった（出力はログに出さない）"
+          exit 1
+        fi
+        echo "$dir: $(jq -r -L "$plan_dir" 'include "terraform-plan"; count_line' "$planjson")"
         {
           printf '## terraform apply: `%s`\n\n' "$dir"
-          printf '| 操作 | アドレス |\n|---|---|\n'
-          terraform -chdir="$dir" show -json "$planfile" \
-            | jq -r '.resource_changes // [] | .[]
-                | (.change.actions | join(",")) as $a
-                | select($a != "no-op" and $a != "read")
-                | "| \(if $a == "create" then "追加" elif $a == "update" then "変更" elif $a == "delete" then "削除" else "置き換え" end) | `\(.address | gsub("`"; ""))` |"'
+          printf '%s\n\n' "$(jq -r -L "$plan_dir" 'include "terraform-plan"; count_line' "$planjson")"
+          printf '| 操作 | アドレス | 置き換えの理由 |\n|---|---|---|\n'
+          jq -r -L "$plan_dir" 'include "terraform-plan"; resource_table_rows' "$planjson"
           printf '\n'
         } >> "$GITHUB_STEP_SUMMARY"
-        terraform -chdir="$dir" apply -input=false -no-color -lock-timeout=5m "$planfile"
+        echo "$dir の apply（進み具合はアドレスと操作だけ）"
+        bash "$plan_dir/terraform-log.sh" json "${logs[2]}" -chdir="$dir" apply -json -input=false -lock-timeout=5m "$planfile"

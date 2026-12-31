@@ -167,8 +167,9 @@ jobs:
       - name: 値の取り出しと合格の条件の比較
         run: bash test/newrelic-nrql/assert.sh
 
-  # terraform-plan: plan の JSON の見本からの変更の行の取り出しと、部品を test/terraform-plan/ok/ の見本（terraform_data とローカルの state。
-  # backend も AWS の provider も使わない）に対して動かした出力を確かめる。外部への要求は Terraform のバイナリの取得（hashicorp/setup-terraform）だけ
+  # terraform-plan: plan の JSON の見本からの変更の行の取り出しと、-json の UI の行の見本からのログに出す行の作り方と、部品を test/terraform-plan/ok/ の見本
+  # （terraform_data とローカルの state。backend も AWS の provider も使わない）に対して動かした出力と、Terraform の出力からログに出す行に目印の値が無いことを確かめる。
+  # 外部への要求は Terraform のバイナリの取得（hashicorp/setup-terraform）だけ
   self-test-terraform-plan:
     name: self-test-terraform-plan
     runs-on: ubuntu-latest
@@ -178,6 +179,8 @@ jobs:
           persist-credentials: false
       - name: plan の JSON の見本から変更の行を取り出す
         run: bash test/terraform-plan/assert.sh rows
+      - name: -json の UI の行の見本からログに出す行を作る（目印の値が出ない）
+        run: bash test/terraform-plan/assert.sh lines
       - name: 全環境（リソースの変更あり、出力だけの変更、変更なし）
         id: all
         uses: ./terraform-plan
@@ -215,6 +218,46 @@ jobs:
           NOENV_CHANGED: ${{ steps.noenv.outputs.changed }}
           NOENV_ENVS: ${{ steps.noenv.outputs.changed-environments }}
         run: bash test/terraform-plan/assert.sh outputs
+      # 部品が入れた Terraform で、部品と同じ terraform-log.sh を test/terraform-plan/log/ の見本（成功する plan と失敗する plan）に動かす
+      - name: Terraform の出力からログに出す行を作る（目印の値が出ない、終了コード）
+        run: bash test/terraform-plan/assert.sh log
+
+  # terraform-apply: 部品を test/terraform-apply/ok/ の見本の写し（terraform_data とローカルの state）に動かし、成功する apply と失敗する apply の
+  # outcome を確かめる。部品と同じ terraform-log.sh で plan と apply を動かし、ログに出す行に目印の値（ID、出力の値、式の値）が無いことと終了コードを確かめる。
+  # 外部への要求は Terraform のバイナリの取得（hashicorp/setup-terraform）だけ
+  self-test-terraform-apply:
+    name: self-test-terraform-apply
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 見本を写す（部品の apply が見本の state を変えないように）
+        run: |
+          mkdir -p .selftest/terraform-apply
+          cp -R test/terraform-apply/ok/. .selftest/terraform-apply/
+      - name: 成功する apply
+        id: created
+        continue-on-error: true
+        uses: ./terraform-apply
+        with:
+          root: .selftest/terraform-apply
+          environment: created
+          state-bucket: local-state-sample
+      - name: 失敗する apply（apply の後に出力の式が失敗する）
+        id: failed
+        continue-on-error: true
+        uses: ./terraform-apply
+        with:
+          root: .selftest/terraform-apply
+          environment: failed
+          state-bucket: local-state-sample
+      - name: outcome と、ログに出す行を確かめる
+        env:
+          CREATED_OUTCOME: ${{ steps.created.outcome }}
+          FAILED_OUTCOME: ${{ steps.failed.outcome }}
+          CREATED_STATE: .selftest/terraform-apply/envs/created/terraform.tfstate
+        run: bash test/terraform-apply/assert.sh
 
   # trivy-scan: 指摘の出る見本・出ない見本・除外・期限切れの除外・判定記録の有無での失敗の切り替えを確かめる。
   # fe と be のリポジトリは job の中で作るローカルの bare リポジトリ（file://）。外部への要求は Trivy のバイナリと、脆弱性の DB と検査の規則の束の取得だけ

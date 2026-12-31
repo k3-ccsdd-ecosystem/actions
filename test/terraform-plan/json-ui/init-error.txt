@@ -1,0 +1,10 @@
+Initializing the backend...
+Initializing provider plugins...
+- Reading providers from ccsdd-marker-value
+╷
+│ Error: Failed to get existing workspaces: S3 bucket in account 123456789012 does not exist.
+│
+│ ccsdd-marker-detail
+╵
+
+Error: Failed to query available provider packages Q0NTREQtTUFSS0VSLWJhc2U2NA==
